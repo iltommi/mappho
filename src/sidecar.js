@@ -82,6 +82,7 @@ export function createSidecar({ label, filename, contentKey, parse, serialize })
 
   return {
     async entries() { await load(); return [...entries]; },
+    async get(key) { await load(); return entries.get(String(key)); },
     async set(key, value) {
       await load();
       entries.set(String(key), value);

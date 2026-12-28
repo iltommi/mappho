@@ -1,5 +1,6 @@
 import { parseDateFromFilename, injectGPS, heicToJpeg, fetchHeicExifForPreserve, injectExif } from './exif.js';
-import { deleteRecord, deleteOrphan, putCached, getCached, UNDATED_TS, findClosestGeotagged } from './db.js';
+import { deleteRecord, deleteOrphan, putCached, getCached, findClosestGeotagged } from './db.js';
+import { hasDate } from './dayrange.js';
 import { downloadFullFile, overwriteFile, uploadFile, deleteFile, getFileStat } from './pcloud.js';
 import { enterPinDropMode, exitPinDropMode, flyToAndPlacePin, addMarker, removeMarker } from './map.js';
 import { syncMapphoOnEdit, ensureInPhotos, ensureOrganizeIndex } from './organize.js';
@@ -9,7 +10,7 @@ import { flushPhotoIndex } from './photoindex.js';
 import { viewOpened, viewClosed } from './nav.js';
 import { searchLocation } from './geocode.js';
 import { log } from './log.js';
-import { createStepProgress, createEditQueue } from './editqueue.js';
+import { createStepProgress, createEditQueue, trackSave } from './editqueue.js';
 
 const bar        = document.getElementById('pin-drop-bar');
 const hintEl     = document.getElementById('pin-drop-hint');
@@ -70,6 +71,7 @@ let pendingPhoto  = null;
 let pendingPhotos = null;
 let pendingLatLng = null;
 let onDone        = null;
+let saving        = false; // a single-photo save is uploading; the bar can't be closed
 
 function fmtDelta(ms) {
   const s = Math.round(ms / 1000);
@@ -87,7 +89,7 @@ export async function startGeotagging(photo, callback) {
   onDone        = callback;
 
   // Resolve a timestamp to compare with geotagged photos
-  const ts = (photo.ts && photo.ts > 0 && photo.ts < UNDATED_TS) ? photo.ts : parseDateFromFilename(photo.name);
+  const ts = hasDate(photo.ts) ? photo.ts : parseDateFromFilename(photo.name);
 
   let initialPin = null;
   let hint       = 'Tap map to place pin';
@@ -113,6 +115,7 @@ export async function startGeotagging(photo, callback) {
   enterPinDropMode({
     initialPin,
     onPlace: ({ lat, lng }) => {
+      if (saving) return;
       pendingLatLng    = { lat, lng };
       saveBtn.disabled = false;
     },
@@ -134,7 +137,7 @@ export async function startBulkGeotagging(photos, callback) {
   // the geotagged photo closest in time to the selection's median date, so
   // the map isn't left blank for a batch that's obviously from one outing.
   const validTs = photos
-    .map(p => (p.ts && p.ts > 0 && p.ts < UNDATED_TS) ? p.ts : parseDateFromFilename(p.name))
+    .map(p => hasDate(p.ts) ? p.ts : parseDateFromFilename(p.name))
     .filter(Boolean)
     .sort((a, b) => a - b);
   const ts = validTs.length ? validTs[Math.floor(validTs.length / 2)] : null;
@@ -173,6 +176,7 @@ export async function startBulkGeotagging(photos, callback) {
   enterPinDropMode({
     initialPin,
     onPlace: ({ lat, lng }) => {
+      if (saving) return;
       pendingLatLng    = { lat, lng };
       saveBtn.disabled = false;
     },
@@ -215,18 +219,21 @@ async function withStaleCheck(fileid, fn) {
 // for MP4), syncs its Photos copy if any, and updates the local cache/map.
 async function applyGeotagToPhoto(photo, lat, lng) {
   const { fileid, name, ts } = photo;
-  const realTs = (ts && ts > 0 && ts < UNDATED_TS) ? ts : parseDateFromFilename(name);
+  const realTs = hasDate(ts) ? ts : parseDateFromFilename(name);
   const isHeic = /\.heic$/i.test(name);
   const isMP4  = isVideo(name);
 
   if (isMP4) {
+    // Photos opened from the map don't carry a hash; don't lose the cached one.
+    const cached   = await getCached(fileid);
+    const hash     = photo.hash ?? cached?.hash ?? null;
+    const rotation = photo.rotation ?? cached?.rotation ?? null;
     removeMarker(fileid);
-    await deleteRecord(fileid);
     await deleteOrphan(fileid);
-    await putCached({ fileid, name, lat, lng, ts: realTs, hash: photo.hash ?? null, rotation: photo.rotation ?? null });
-    addMarker({ fileid, name, lat, lng, ts: realTs, rotation: photo.rotation ?? null });
+    await putCached({ fileid, name, lat, lng, ts: realTs, hash, rotation });
+    addMarker({ fileid, name, lat, lng, ts: realTs, rotation });
     await setVideoMetaEntry(fileid, { lat, lng, ts: realTs });
-    return { oldFileid: fileid, newFileid: fileid, newName: name, ts: realTs, lat, lng };
+    return { oldFileid: fileid, newFileid: fileid, newName: name, ts: realTs, lat, lng, rotation };
   }
 
   await ensureOrganizeIndex(); // before any remote write — see its comment
@@ -271,7 +278,7 @@ async function applyGeotagToPhoto(photo, lat, lng) {
     return { oldFileid: fileid, newFileid, newName: orgName ?? jpegName, ts: realTs, lat, lng };
   }
 
-  const { hash: oldHash } = await getFileStat(fileid).catch(() => ({}));
+  const { hash: oldHash } = await withStaleCheck(fileid, () => getFileStat(fileid));
 
   setStep('download');
   log('Geotag', `Downloading ${name}…`);
@@ -288,7 +295,14 @@ async function applyGeotagToPhoto(photo, lat, lng) {
 
   setStep('upload');
   log('Geotag', 'Uploading to pCloud…');
-  const newFileid = await withUploadProgress(onProgress => overwriteFile(fileid, modified, { onProgress }));
+  let newFileid;
+  try {
+    newFileid = await withUploadProgress(onProgress => overwriteFile(fileid, modified, { onProgress }));
+  } catch (e) {
+    const cached = await getCached(fileid).catch(() => null);
+    if (cached?.lat != null) addMarker(cached); // still where it was
+    throw e;
+  }
 
   const { hash: newHash } = await getFileStat(newFileid).catch(() => ({}));
   await syncMapphoOnEdit({ oldHash, newFileid, newHash, ts: realTs });
@@ -323,10 +337,12 @@ saveBtn.addEventListener('click', async () => {
   }
 
   if (!pendingPhoto) return;
+  saving              = true;
   saveBtn.disabled    = true;
+  cancelBtn.disabled  = true;
   saveBtn.textContent = '⏳ Saving…';
   try {
-    const r = await applyGeotagToPhoto(pendingPhoto, lat, lng);
+    const r = await trackSave(applyGeotagToPhoto(pendingPhoto, lat, lng));
     finish();
     flushPhotoIndex();
     onDone?.({ success: true, ...r });
@@ -335,6 +351,8 @@ saveBtn.addEventListener('click', async () => {
     // A stale photo's record is already purged (see applyGeotagToPhoto) —
     // nothing to retry, so close instead of re-enabling Save on a dead photo.
     if (e.staleFile) { finish(); onDone?.({ success: false, stale: true }); return; }
+    saving              = false;
+    cancelBtn.disabled  = false;
     hintEl.textContent  = `Error: ${e.message}`;
     saveBtn.disabled    = false;
     saveBtn.textContent = '💾 Save';
@@ -342,6 +360,7 @@ saveBtn.addEventListener('click', async () => {
 });
 
 function cancelPinDrop() {
+  if (saving) { _statusFn?.('📍 Still saving — one moment…', 3000); return; }
   const wasBulk = mode === 'bulk';
   const cb = onDone;
   finish();
@@ -350,6 +369,8 @@ function cancelPinDrop() {
 cancelBtn.addEventListener('click', cancelPinDrop);
 
 function finish() {
+  saving = false;
+  cancelBtn.disabled = false;
   exitPinDropMode();
   bar.style.display = 'none';
   document.body.classList.remove('action-bar-open');
@@ -396,6 +417,6 @@ export function enqueueBulkGeotag(list, lat, lng, cb, skipped = 0) {
   geotagQueue.enqueue(list, { lat, lng }, cb, skipped);
 }
 
-export function getPendingBulkGeotag() { return geotagQueue.getPending(); }
-export function discardPendingBulkGeotag() { geotagQueue.discardPending(); }
-export async function resumeBulkGeotag(callback) { return geotagQueue.resume(callback); }
+export function checkPendingBulkGeotagResume(cb) {
+  return geotagQueue.checkPendingResume(cb);
+}

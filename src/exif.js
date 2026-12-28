@@ -30,9 +30,12 @@ export async function extractEXIF(buffer, fileid = null, name = '') {
 
     try {
       const tags = await exifr.parse(parseTarget, { exif: true, tiff: false, gps: false,
-        pick: ['CreateDate', 'DateTimeOriginal', 'DateTime', 'DateTimeDigitized'] });
-      const d = tags?.CreateDate ?? tags?.DateTimeOriginal ?? tags?.DateTime ?? tags?.DateTimeDigitized;
-      if (d instanceof Date && !isNaN(d) && d.getFullYear() >= 1900 && d.getFullYear() <= 2100) result.ts = d.getTime();
+        pick: ['DateTimeOriginal', 'CreateDate'] });
+      // DateTimeOriginal is when the photo was taken; CreateDate is exifr's
+      // name for DateTimeDigitized, which for a scanned print is the scan date.
+      const d = [tags?.DateTimeOriginal, tags?.CreateDate].find(v =>
+        v instanceof Date && !isNaN(v) && v.getFullYear() >= 1900 && v.getFullYear() <= 2100);
+      if (d) result.ts = d.getTime();
     } catch { /* no date */ }
   }
 
@@ -244,11 +247,9 @@ export function injectGPS(buffer, lat, lng) {
 }
 
 export function toDMS(decimal) {
-  const deg = Math.floor(decimal);
-  const minF = (decimal - deg) * 60;
-  const min  = Math.floor(minF);
-  const sec  = Math.round((minF - min) * 60 * 1000);
-  return [[deg, 1], [min, 1], [sec, 1000]];
+  // Round once, up front, so seconds can't come out as 60.
+  const ms = Math.round(decimal * 3600 * 1000);
+  return [[Math.floor(ms / 3600000), 1], [Math.floor(ms / 60000) % 60, 1], [ms % 60000, 1000]];
 }
 
 // ── HEIC EXIF location (2-pass range fetch) ───────────────────────────────────
@@ -514,6 +515,9 @@ export async function showExif(fileid, name) {
     exifListEl.appendChild(frag);
   } catch (e) {
     exifPanel.classList.remove('loading');
-    exifListEl.innerHTML = `<p class="exif-empty">Error: ${e.message}</p>`;
+    const err = document.createElement('p');
+    err.className = 'exif-empty';
+    err.textContent = `Error: ${e.message}`;
+    exifListEl.replaceChildren(err);
   }
 }

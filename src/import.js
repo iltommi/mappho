@@ -3,10 +3,12 @@ import { base64ToArrayBuffer } from './pcloud.js';
 import { extractEXIF } from './exif.js';
 import { importNewFile, flushOrganizeIndex } from './organize.js';
 import { putCached, putOrphan } from './db.js';
+import { hasDate } from './dayrange.js';
 import { addMarker } from './map.js';
 import { flushPhotoIndex } from './photoindex.js';
 import { startBackgroundSync, updateBackgroundSync, stopBackgroundSync } from './backgroundsync.js';
 import { BULK_CONCURRENCY } from './editqueue.js';
+import { showStatus } from './status.js';
 import { log } from './log.js';
 
 // Native (Android-only) bridge to MediaExchangePlugin.java's share-receiving
@@ -27,13 +29,16 @@ const MediaExchange = registerPlugin('MediaExchange');
 // backgroundsync.js directly (a generic, reference-counted module regardless
 // of shape) so a multi-photo share survives being backgrounded mid-upload.
 
+const plural = n => `${n} photo${n === 1 ? '' : 's'}`;
+
 async function importOnePhoto(item) {
   const { buf, filename } = item;
   const exif = await extractEXIF(buf, null, filename);
   const hasGps = exif.lat != null;
-  const ts = (exif.ts && exif.ts > 0) ? exif.ts : null;
+  const ts = hasDate(exif.ts) ? exif.ts : null;
 
-  const { fileid, name, hash } = await importNewFile({ buf, filename, ts });
+  const { fileid, name, hash, duplicate } = await importNewFile({ buf, filename, ts });
+  if (duplicate) { log('Import', `${filename}: already in the library as ${name}`); return { duplicate: true }; }
 
   // Matches the exact record shape a normal scan builds (main.js's
   // processFile) — ts: null (not UNDATED_TS) for the cache; putOrphan
@@ -49,7 +54,7 @@ async function importOnePhoto(item) {
   await putCached(record);
   if (hasGps) addMarker(record);
   else await putOrphan(record);
-  return record;
+  return { duplicate: false };
 }
 
 // items: [{ buf: ArrayBuffer, filename: string }]. `onDone` receives
@@ -62,20 +67,22 @@ export async function importSharedPhotos(items, onDone) {
   const protectedRun = await startBackgroundSync('Mappho — importing', `Importing… 0/${items.length}`);
   const bgNote = protectedRun ? '' : ' — keep Mappho open, background sync unavailable';
 
-  let ok = 0, failed = 0, done = 0;
+  let ok = 0, failed = 0, duplicates = 0, done = 0;
+  showStatus(`📥 Importing ${plural(items.length)}…${bgNote}`, 0);
   let nextIndex = 0;
   async function worker() {
     while (nextIndex < items.length) {
       const item = items[nextIndex++];
       log('Import', item.filename);
       try {
-        await importOnePhoto(item);
-        ok++;
+        if ((await importOnePhoto(item)).duplicate) duplicates++;
+        else ok++;
       } catch (e) {
         failed++;
         log('Import error', `${item.filename}: ${e.message}`);
       }
       done++;
+      showStatus(`📥 Importing… ${done}/${items.length}${bgNote}`, 0);
       updateBackgroundSync('Mappho — importing', `Importing… ${done}/${items.length}${bgNote}`);
     }
   }
@@ -86,6 +93,11 @@ export async function importSharedPhotos(items, onDone) {
     flushPhotoIndex();
     stopBackgroundSync();
   }
+  const notes = [
+    duplicates ? `${duplicates} already in your library` : '',
+    failed ? `${failed} failed — share again to retry` : '',
+  ].filter(Boolean).join(', ');
+  showStatus(`${failed ? '⚠️' : '📥'} Imported ${plural(ok)}${notes ? ` (${notes})` : ''}`, failed ? 10000 : 6000);
   onDone?.({ success: ok > 0, count: ok, failed });
 }
 
@@ -95,10 +107,16 @@ export async function importSharedPhotos(items, onDone) {
 // whenever the plugin's 'shareReceived' event fires while already running.
 export async function checkPendingShare(onDone) {
   const result = await MediaExchange.getPendingShare().catch(() => null);
+  if (result?.unreadable) showStatus(`❌ ${plural(result.unreadable)} shared to Mappho could not be read.`, 8000);
   const items = result?.items;
   if (!items?.length) return;
-  const decoded = items.map(({ base64Data, filename }) => ({ buf: base64ToArrayBuffer(base64Data), filename }));
-  await importSharedPhotos(decoded, onDone);
+  try {
+    const decoded = items.map(({ base64Data, filename }) => ({ buf: base64ToArrayBuffer(base64Data), filename }));
+    await importSharedPhotos(decoded, onDone);
+  } catch (e) {
+    log('Import error', e.message);
+    showStatus(`❌ Import failed: ${e.message}`, 8000);
+  }
 }
 
 // Same "swallow, don't throw" contract as every other native-plugin call in
@@ -106,7 +124,9 @@ export async function checkPendingShare(onDone) {
 // not just a resolved-with-error) if MediaExchange isn't implemented on this
 // platform, which is never true on a real Android build but is true for the
 // web dev server this app is also previewed in.
-export function listenForShares(onDone) {
-  MediaExchange.addListener('shareReceived', () => { checkPendingShare(onDone); })
+// `isReady` is false until the user is signed in and the cache is loaded; a
+// share arriving before that stays pending for the startup check.
+export function listenForShares(isReady, onDone) {
+  MediaExchange.addListener('shareReceived', () => { if (isReady()) checkPendingShare(onDone); })
     .catch(e => log('Import', `listenForShares unavailable: ${e.message}`));
 }

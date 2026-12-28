@@ -6,13 +6,10 @@ import { embedQuery } from './textembed.js';
 import { getEmbeddingsMatrix } from './embeddings.js';
 import { log } from './log.js';
 
-const DEFAULT_TOP_K = 200; // cross-modal CLIP similarity scores don't have a
-// stable "good match" threshold the way same-modality (text-text) scores do,
-// so a fixed result-count cap is safer than guessing a similarity cutoff.
-
-// Returns [{ hash, score }, ...] sorted by descending similarity, or []
-// if the embeddings corpus or text encoder aren't available.
-export async function rankByQuery(text, { topK = DEFAULT_TOP_K } = {}) {
+// Returns [{ hash, score }, ...] for the whole corpus, sorted by descending
+// similarity, or [] if the corpus isn't available. The caller cuts this down
+// (after applying its other filters, or matches would go missing).
+export async function rankByQuery(text) {
   const query = text.trim();
   if (!query) return [];
   const [queryVec, matrix] = await Promise.all([embedQuery(query), getEmbeddingsMatrix()]);
@@ -34,5 +31,5 @@ export async function rankByQuery(text, { topK = DEFAULT_TOP_K } = {}) {
   }
   scored.sort((a, b) => b.score - a.score);
   log('Search', `"${query}" ranked ${hashes.length} photos in ${(performance.now() - t0).toFixed(0)}ms`);
-  return topK ? scored.slice(0, topK) : scored;
+  return scored;
 }

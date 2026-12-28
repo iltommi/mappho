@@ -1,7 +1,8 @@
 import { openDB } from 'idb';
+import { isVideo } from './mp4.js';
 
 const DB_NAME = 'mappho';
-const DB_VERSION = 11;
+const DB_VERSION = 12;
 const STORE = 'photos';
 const ORPHAN_STORE = 'orphans';
 const MAPPHO_INDEX_STORE = 'mappho_index';
@@ -16,6 +17,10 @@ const TEXT_MODEL_STORE = 'text_model_files'; // key = relative filename (e.g. 'o
 // listings (e.g. the grid view). Exported so callers can recognize/query
 // "no real date" orphans (e.g. the by_ts index has no concept of null).
 export const UNDATED_TS = Number.MAX_SAFE_INTEGER;
+
+// Lowest timestamp treated as a real date. Negative values are legitimate:
+// scanned photos can predate 1970. See hasDate in dayrange.js.
+export const MIN_DATED_TS = Date.UTC(1899, 11, 31);
 
 let _db;
 async function db() {
@@ -75,6 +80,19 @@ async function db() {
       }
       if (oldVersion < 11) {
         db.createObjectStore(TEXT_MODEL_STORE);
+      }
+      if (oldVersion < 12) {
+        // Videos from a camera with an unset clock were stored as dated ~1904.
+        // That used to read as "no date" because every negative ts did; now
+        // that pre-1970 dates count, clear them.
+        for (const [name, undated] of [[STORE, null], [ORPHAN_STORE, UNDATED_TS]]) {
+          let cursor = await tx.objectStore(name).openCursor();
+          while (cursor) {
+            const v = cursor.value;
+            if (v.ts < 0 && isVideo(v.name)) await cursor.update({ ...v, ts: undated });
+            cursor = await cursor.continue();
+          }
+        }
       }
     },
   });
@@ -297,12 +315,12 @@ export async function getAllNonIgnoredPage(offset, limit) {
 // Photos with both GPS and a real date — "Position & Date" in Settings.
 // Unlike countAllNonIgnored above, this subset is defined by having a valid
 // ts, so the by_ts index (chronological order, like every other grid) is
-// safe to use here. Count via the existing countGeotaggedInRange(1, UNDATED_TS-1)
+// safe to use here. Count via the existing countGeotaggedInRange(MIN_DATED_TS, UNDATED_TS-1)
 // — same predicate, no need for a separate counter.
 export async function getPositionAndDatePage(offset, limit) {
   const d = await db();
   const tx = d.transaction(STORE, 'readonly');
-  let cursor = await tx.store.index('by_ts').openCursor(IDBKeyRange.bound(1, UNDATED_TS - 1));
+  let cursor = await tx.store.index('by_ts').openCursor(IDBKeyRange.bound(MIN_DATED_TS, UNDATED_TS - 1));
   const results = [];
   let skipped = 0;
   while (cursor) {
@@ -322,7 +340,7 @@ export async function countLocatedUndated() {
   let count = 0;
   while (cursor) {
     const v = cursor.value;
-    if (v.lat != null && v.ignored !== 1 && !(v.ts > 0 && v.ts < UNDATED_TS)) count++;
+    if (v.lat != null && v.ignored !== 1 && !(v.ts && v.ts >= MIN_DATED_TS && v.ts < UNDATED_TS)) count++;
     cursor = await cursor.continue();
   }
   return count;
@@ -336,7 +354,7 @@ export async function getLocatedUndatedPage(offset, limit) {
   let skipped = 0;
   while (cursor) {
     const v = cursor.value;
-    if (v.lat != null && v.ignored !== 1 && !(v.ts > 0 && v.ts < UNDATED_TS)) {
+    if (v.lat != null && v.ignored !== 1 && !(v.ts && v.ts >= MIN_DATED_TS && v.ts < UNDATED_TS)) {
       if (skipped < offset) { skipped++; }
       else { results.push(v); if (results.length >= limit) break; }
     }
@@ -500,7 +518,7 @@ export async function getOrphanDateRange() {
   const d = await db();
   const tx = d.transaction(ORPHAN_STORE, 'readonly');
   const index = tx.store.index('by_ts');
-  const dated = IDBKeyRange.bound(1, UNDATED_TS - 1); // exclude the no-date sentinel at the top end too
+  const dated = IDBKeyRange.bound(MIN_DATED_TS, UNDATED_TS - 1); // exclude the no-date sentinel at the top end too
   const minCursor = await index.openCursor(dated, 'next');
   const maxCursor = await index.openCursor(dated, 'prev');
   if (!minCursor || !maxCursor) return null;

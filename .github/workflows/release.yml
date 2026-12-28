@@ -25,6 +25,9 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
+      - name: Run tests
+        run: npm test
+
       - name: Build web assets
         run: npm run build
 

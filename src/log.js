@@ -70,7 +70,14 @@ export function log(label, data) {
   const entry = document.createElement('div');
   entry.className = 'log-entry';
   const time = new Date().toISOString().slice(11, 23);
-  entry.innerHTML = `<span class="log-time">${time}</span> <span class="log-label">${label}</span>`;
+  // textContent, not innerHTML: labels include file names.
+  const timeEl = document.createElement('span');
+  timeEl.className = 'log-time';
+  timeEl.textContent = time;
+  const labelEl = document.createElement('span');
+  labelEl.className = 'log-label';
+  labelEl.textContent = label;
+  entry.append(timeEl, ' ', labelEl);
   if (data !== undefined) {
     const pre = document.createElement('pre');
     pre.textContent = typeof data === 'string' ? data : JSON.stringify(data, null, 2);

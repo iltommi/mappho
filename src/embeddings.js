@@ -12,6 +12,7 @@
 import { statByPath, downloadJsonFile, downloadFullFileNative, LARGE_FILE_TIMEOUT } from './pcloud.js';
 import { getEmbeddingsBlob, putEmbeddingsBlob, clearEmbeddingsBlob } from './db.js';
 import { normPcloudHash } from './hashutil.js';
+import { applyEmbeddingAliases, pruneEmbeddingAliases } from './embeddingalias.js';
 import { log } from './log.js';
 
 const MANIFEST_PATH = '/Photos/embeddings-manifest.json';
@@ -52,6 +53,7 @@ async function fetchAndStore() {
     buffer: buf,
   };
   await putEmbeddingsBlob(record);
+  pruneEmbeddingAliases(hashes);
   localStorage.setItem(MANIFEST_HASH_KEY, String(manifestStat.hash ?? ''));
   localStorage.setItem(BINARY_HASH_KEY, String(binaryStat.hash ?? ''));
   log('Embeddings', `synced ${manifest.count} photo embeddings (${manifest.dtype}, dim ${manifest.dim}, model ${manifest.model ?? '?'})`);
@@ -133,5 +135,6 @@ export async function clearEmbeddings() {
 // Returns { hashes, dim, dtype, quantScale, count, vectors } or null if
 // unavailable — the raw material for the ranking scan in search.js.
 export async function getEmbeddingsMatrix() {
-  return load();
+  const matrix = await load();
+  return matrix && { ...matrix, hashes: applyEmbeddingAliases(matrix.hashes) };
 }

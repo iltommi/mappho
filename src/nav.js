@@ -36,7 +36,7 @@ export function restoreTop() {
 }
 
 // Hardware/system back: close (or delegate to) the top view. Returns false
-// when nothing is open, so the caller can minimize the app instead.
+// when nothing is open, so the caller can leave the app instead.
 export function navBack() {
   const top = stack[stack.length - 1];
   if (!top) return false;

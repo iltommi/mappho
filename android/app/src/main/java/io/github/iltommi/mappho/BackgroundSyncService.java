@@ -23,6 +23,14 @@ public class BackgroundSyncService extends Service {
     public static final String EXTRA_TITLE = "title";
     public static final String EXTRA_BODY = "body";
 
+    // Each start or progress update renews the wake lock for this long, so it
+    // lasts as long as a job keeps making progress and not much longer.
+    private static final long WAKE_LOCK_MS = 30 * 60 * 1000L;
+
+    // Read by BackgroundSyncPlugin so a progress update never starts a new
+    // service after this one ended.
+    static volatile boolean running = false;
+
     private PowerManager.WakeLock wakeLock;
 
     @Override
@@ -39,21 +47,23 @@ public class BackgroundSyncService extends Service {
         // The foreground service keeps the process from being killed, but on
         // its own doesn't stop the CPU from dozing once the screen turns off
         // mid-batch — a bulk operation left running unattended for a while is
-        // exactly when that happens. Timeout is a safety net, not a real
-        // limit: stop() always releases this well before 30 minutes.
+        // exactly when that happens. Acquired in onStartCommand.
         PowerManager pm = getSystemService(PowerManager.class);
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "mappho:sync");
-        wakeLock.acquire(30 * 60 * 1000L);
+        wakeLock.setReferenceCounted(false);
+        running = true;
     }
 
     @Override
     public void onDestroy() {
+        running = false;
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         super.onDestroy();
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        wakeLock.acquire(WAKE_LOCK_MS);
         String title = intent != null ? intent.getStringExtra(EXTRA_TITLE) : null;
         String body  = intent != null ? intent.getStringExtra(EXTRA_BODY)  : null;
         Notification notification = buildNotification(
@@ -65,6 +75,25 @@ public class BackgroundSyncService extends Service {
             startForeground(NOTIFICATION_ID, notification);
         }
         return START_NOT_STICKY;
+    }
+
+    // Android 15+ allows a dataSync service 6 hours a day in the background and
+    // crashes the app if it doesn't stop when told. The job itself carries on
+    // for as long as the system leaves the process alone, and what's left is
+    // offered for resuming on the next launch.
+    @Override
+    public void onTimeout(int startId, int fgsType) {
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopSelf();
+    }
+
+    // Swiped away from Recents: the WebView doing the work is gone, so don't
+    // leave a "working" notification behind.
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        stopForeground(true);
+        stopSelf();
+        super.onTaskRemoved(rootIntent);
     }
 
     private Notification buildNotification(String title, String body) {

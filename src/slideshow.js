@@ -1,5 +1,7 @@
 import { fetchThumbSrc, getFileFolderName, deleteFile, downloadFullFile, getFileStat, getPublicLink, bufToBase64 } from './pcloud.js';
-import { deleteRecord, deleteOrphan, getCached, UNDATED_TS } from './db.js';
+import { deleteRecord, deleteOrphan, getCached } from './db.js';
+import { hasDate } from './dayrange.js';
+import { showStatus } from './status.js';
 import { getFacesForHash, getFacesPeople, getFaceRegions, getPeoplePresent } from './faces.js';
 import { isFlagged, toggleFlag } from './flags.js';
 import { removeVideoMetaEntry } from './videometa.js';
@@ -65,6 +67,7 @@ export function setIgnoreHandler(fn, { icon = '🚫', title = 'Ignore' } = {}) {
   ignoreHandler = fn;
   ignoreBtn.textContent = icon;
   ignoreBtn.title = title;
+  ignoreBtn.setAttribute('aria-label', title);
 }
 export function setEditHandler(fn)         { editHandler = fn; }
 export function setAfterDeleteCallback(fn) { afterDeleteCb = fn; }
@@ -325,14 +328,14 @@ function setStatusBarHidden(hidden) {
   (hidden ? SystemBars.hide : SystemBars.show)({ bar: SystemBarType.StatusBar }).catch(() => {});
 }
 
-let closeHandler = null;
+// Called when the slideshow closes to hand the screen to a flow that needs the
+// map visible (geotag pin drop, date filter), so grid.js can take down a grid
+// that's still open underneath. Registered once, not per open, so it also
+// applies to a slideshow resumed after an earlier edit.
+let handoffHandler = null;
+export function setHandoffHandler(fn) { handoffHandler = fn; }
 
-// Called whenever the slideshow closes. `handoff` is true when closing to
-// hand control to another full-screen flow (geotag/fix-date pin drop) that
-// needs the map fully visible underneath; false for a plain dismissal
-// (X button, Escape, empty list) where an opener like the grid view can
-// just stay as it was.
-export function setCloseHandler(fn) { closeHandler = fn; }
+export function isSlideshowOpen() { return el.classList.contains('open'); }
 
 function close({ handoff = false } = {}) {
   setStatusBarHidden(false);
@@ -360,9 +363,7 @@ function close({ handoff = false } = {}) {
   resetImgZoom(false);
   centerTrack(false);
   resetDeleteBtn();
-  const cb = closeHandler;
-  closeHandler = null;
-  cb?.({ handoff });
+  if (handoff) handoffHandler?.();
   // On handoff the screen goes to the pin-drop/fix-date flow, not back to
   // whatever opened the slideshow — don't re-show a hidden parent popup.
   viewClosed('slideshow', { restoreParent: !handoff });
@@ -410,15 +411,21 @@ ignoreBtn.addEventListener('click', async () => {
   if (!photos.length) {
     ignoreBtn.disabled = false;
     close();
-    ignoreHandler(photo).catch(e => console.error('ignore error:', e));
+    runIgnore(photo);
     return;
   }
   if (current >= photos.length) current = photos.length - 1;
   ignoreBtn.disabled = false;
-  await go(current);
-
-  ignoreHandler(photo).catch(e => console.error('ignore error:', e));
+  go(current);
+  runIgnore(photo);
 });
+
+function runIgnore(photo) {
+  ignoreHandler(photo).catch(e => {
+    log('ignore error', e.message);
+    showStatus(`❌ ${ignoreBtn.title} failed: ${e.message}`);
+  });
+}
 
 exifBtn.addEventListener('click', () => {
   const photo = photos[current];
@@ -450,6 +457,11 @@ closeBtn.addEventListener('click', () => close());
 // ── Share ─────────────────────────────────────────────────────────────────────
 
 export const SMALL_VIDEO_THRESHOLD = 50 * 1024 * 1024; // 50 MB — download & share directly below this
+
+// Dismissing the share sheet rejects too; that isn't a failure.
+export function isShareCancel(e) {
+  return e?.name === 'AbortError' || /cancel/i.test(e?.message ?? '');
+}
 
 export function confirmVideoShare(sizeMB) {
   return new Promise(resolve => {
@@ -515,7 +527,7 @@ shareBtn.addEventListener('click', async () => {
     } else {
       const shareName = photo.name.replace(/\.heic$/i, '.jpg');
       const src = await fetchThumbSrc(photo.fileid, '2048x2048');
-      if (!src) { log('share', 'thumb fetch returned null'); return; }
+      if (!src) throw new Error('could not load the photo');
       const b64 = src.slice(src.indexOf(',') + 1);
       const written = await Filesystem.writeFile({ path: shareName, data: b64, directory: Directory.Cache });
       log('share', `temp file: ${written.uri}`);
@@ -526,7 +538,10 @@ shareBtn.addEventListener('click', async () => {
       }
     }
   } catch (e) {
-    if (e.name !== 'AbortError') log('share error', e.message ?? String(e));
+    if (!isShareCancel(e)) {
+      log('share error', e.message ?? String(e));
+      showStatus(`❌ Share failed: ${e.message ?? e}`);
+    }
   } finally {
     shareBtn.disabled = false;
     shareBtn.textContent = origText;
@@ -537,6 +552,7 @@ shareBtn.addEventListener('click', async () => {
 
 let _deleteConfirmTimer = null;
 let _deleteConfirmPending = false;
+let _deleting = false;
 
 function resetDeleteBtn() {
   clearTimeout(_deleteConfirmTimer);
@@ -561,6 +577,8 @@ deleteBtn.addEventListener('click', async () => {
   const photo = photos[current];
   if (!photo) { resetDeleteBtn(); return; }
 
+  const list = photos;
+  _deleting = true;
   deleteBtn.disabled = true;
   deleteBtn.textContent = '⏳';
   deleteBtn.title = 'Deleting…';
@@ -569,19 +587,17 @@ deleteBtn.addEventListener('click', async () => {
     await Promise.all([deleteRecord(photo.fileid), deleteOrphan(photo.fileid), removeVideoMetaEntry(photo.fileid), removeOrganizedEntry(photo.fileid), removeIgnoredEntry(photo.fileid)]);
     removeMarker(photo.fileid);
     imgCache.delete(photo.fileid);
+    afterDeleteCb?.(photo.fileid);
 
-    photos.splice(current, 1);
-    noteLazyRemoval();
-
-    afterDeleteCb?.();
-
-    if (!photos.length) { close(); return; }
-    if (current >= photos.length) current = photos.length - 1;
-    resetDeleteBtn();
-    await go(current);
+    // The user may have swiped on, or closed the slideshow, in the meantime.
+    _deleting = false;
+    if (photos === list) await dropPhoto(photo);
   } catch (e) {
+    log('Delete error', `${photo.name}: ${e.message}`);
+    showStatus(`❌ Delete failed: ${e.message}`);
+  } finally {
+    _deleting = false;
     resetDeleteBtn();
-    console.error('Delete error:', e);
   }
 });
 
@@ -785,11 +801,12 @@ async function navigate(dir) {
   busy = false;
 
   if (!curImg.style.display || curImg.style.display === 'none') {
+    const photo = photos[current];
     let src;
     try {
-      src = await fetchCached(photos[current].fileid, photos[current].name, photos[current].rotation);
+      src = await fetchCached(photo.fileid, photo.name, photo.rotation);
     } catch (e) {
-      if (e.pcloudResult === 2009) { await purgeAndAdvance(current); return; }
+      if (e.pcloudResult === 2009) { await purgeAndAdvance(photo); return; }
       throw e;
     }
     if (id !== reqId) return;
@@ -860,16 +877,27 @@ async function fetchCached(fileid, name = '', rotation = 0) {
 
 // Remove a photo whose pCloud file no longer exists: purge from DB, splice
 // from the in-memory list, then re-enter at the same position (or close).
-async function purgeAndAdvance(index) {
-  const { fileid } = photos[index];
+async function purgeAndAdvance(photo) {
+  const { fileid } = photo;
   imgCache.delete(fileid);
   removeMarker(fileid);
   Promise.all([deleteRecord(fileid), deleteOrphan(fileid)]).catch(() => {});
   log('Purged stale file from slideshow', fileid);
+  await dropPhoto(photo);
+}
+
+// Takes a photo out of the list. If it's the one on screen its successor is
+// shown; otherwise the current slide stays put.
+async function dropPhoto({ fileid }) {
+  const index = photos.findIndex(p => p.fileid === fileid);
+  if (index === -1) return;
+  const wasCurrent = index === current;
   photos.splice(index, 1);
   noteLazyRemoval();
   if (!photos.length) { close(); return; }
-  await go(Math.min(index, photos.length - 1));
+  if (index < current) current--;
+  if (wasCurrent) await go(Math.min(index, photos.length - 1));
+  else { updateCounter(); loadSidePanes(); }
 }
 
 function loadSidePanes() {
@@ -896,9 +924,9 @@ function updateCounter() {
     ? lazyTotal
     : lazyDone ? photos.length : `${photos.length}+`;
   const { ts, lat } = photos[current];
-  const hasDate = ts && ts < UNDATED_TS;
-  const dateStr = hasDate ? fmtDateTime(ts) : '';
-  filterBtn.style.display = hasDate ? '' : 'none';
+  const dated = hasDate(ts);
+  const dateStr = dated ? fmtDateTime(ts) : '';
+  filterBtn.style.display = dated ? '' : 'none';
   const metaStr = [lat != null ? '📍' : '', _facesPeopleNames.length ? `👥 ${_facesPeopleNames.length}` : '']
     .filter(Boolean).join(' ');
   const parts = [`${current + 1} / ${total}`, dateStr, metaStr].filter(Boolean);
@@ -909,6 +937,7 @@ function updateCounter() {
 }
 
 function updateCaption() {
+  if (!_deleting) resetDeleteBtn(); // a pending confirmation was for the previous photo
   const { name, fileid } = photos[current];
   updateCounter();
 
@@ -944,11 +973,14 @@ async function maybeLoadMore() {
   if (!lazyFetch || lazyDone || lazyPending) return;
   if (current < photos.length - LOAD_AHEAD) return;
   lazyPending = true;
+  const fetcher = lazyFetch;
   try {
-    const page = await lazyFetch(lazyOffset, PAGE_SIZE);
+    const page = await fetcher(lazyOffset, PAGE_SIZE);
+    if (lazyFetch !== fetcher) return; // closed or replaced meanwhile
     lazyOffset += page.length;
     if (page.length < PAGE_SIZE) lazyDone = true;
-    photos.push(...page);
+    const have = new Set(photos.map(p => p.fileid));
+    photos.push(...page.filter(p => !have.has(p.fileid)));
     updateCounter();
   } finally {
     lazyPending = false;
@@ -970,11 +1002,12 @@ async function go(index) {
   nextImg.src = '';
   centerTrack(false);
 
+  const photo = photos[current];
   let src;
   try {
-    src = await fetchCached(photos[current].fileid, photos[current].name, photos[current].rotation);
+    src = await fetchCached(photo.fileid, photo.name, photo.rotation);
   } catch (e) {
-    if (e.pcloudResult === 2009) { await purgeAndAdvance(current); return; }
+    if (e.pcloudResult === 2009) { await purgeAndAdvance(photo); return; }
     throw e;
   }
   if (id !== reqId) return;
@@ -988,27 +1021,26 @@ async function go(index) {
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
-// Patches the current slide's metadata in-place after an edit (fix-date, geotag).
-// Transfers the thumbnail cache from old fileid to new so no re-fetch is needed.
-// lat/lng are optional — fix-date/photo-edit callers omit them, which leaves
-// whatever the slide already had untouched instead of clobbering it with
-// undefined; geotag callers pass the newly-saved coordinates.
-export function updateCurrentSlideshowItem({ fileid, name, ts, lat, lng }) {
-  if (!photos.length || !el.classList.contains('open')) return;
-  const old = photos[current];
-  if (old.fileid !== fileid && imgCache.has(old.fileid)) {
-    imgCache.set(fileid, imgCache.get(old.fileid));
-    imgCache.delete(old.fileid);
+// Patches a photo in the open slideshow after an edit, wherever it is in the
+// list — by the time an upload finishes the user may be on another slide.
+// Transfers the thumbnail cache from old fileid to new so no re-fetch is
+// needed. Undefined fields are left as they were.
+export function updateSlideshowItem(oldFileid, patch) {
+  const index = photos.findIndex(p => p.fileid === oldFileid);
+  if (index === -1) return;
+  const defined = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined));
+  photos[index] = { ...photos[index], ...defined };
+  const { fileid } = photos[index];
+  if (fileid !== oldFileid) {
+    if (imgCache.has(oldFileid)) {
+      imgCache.set(fileid, imgCache.get(oldFileid));
+      imgCache.delete(oldFileid);
+    }
+    // The edit replaced the file, so the carried hash is stale — drop it and
+    // let lookups fall back to the freshly updated cache record.
+    delete photos[index].hash;
   }
-  photos[current] = {
-    ...old, fileid, name, ts,
-    ...(lat !== undefined ? { lat } : {}),
-    ...(lng !== undefined ? { lng } : {}),
-  };
-  // The edit replaced the file, so the carried hash is stale — drop it and let
-  // the faces lookup fall back to the freshly updated cache record.
-  if (old.fileid !== fileid) delete photos[current].hash;
-  updateCaption();
+  if (index === current) updateCaption();
 }
 
 export function getCurrentSlideshowIndex() { return current; }
@@ -1031,10 +1063,14 @@ function snapshotForResume() {
 // next photo, so a tagging/dating sweep naturally moves forward. No-op if
 // nothing was snapshotted (e.g. this is called from a flow that doesn't
 // route through geotagBtn/fixDateBtn/fixTimeBtn).
-export function resumeAfterHandoff({ success, fileid, name, ts, lat, lng } = {}) {
+export function resumeAfterHandoff({ success, oldFileid, fileid, name, ts, lat, lng } = {}) {
   const snap = resumeSnapshot;
-  resumeSnapshot = null;
   if (!snap) { log('Slideshow resume', 'no snapshot pending — nothing to resume'); return; }
+  if (success && oldFileid !== snap.seedItems[snap.index]?.fileid) {
+    log('Slideshow resume', 'snapshot belongs to another photo — not resuming');
+    return;
+  }
+  resumeSnapshot = null;
   const items = snap.seedItems.slice();
   if (success) {
     items[snap.index] = {
@@ -1045,6 +1081,7 @@ export function resumeAfterHandoff({ success, fileid, name, ts, lat, lng } = {})
       ...(lat !== undefined ? { lat } : {}),
       ...(lng !== undefined ? { lng } : {}),
     };
+    if (fileid !== oldFileid) delete items[snap.index].hash; // stale, see updateSlideshowItem
   }
   const total = snap.total ?? items.length;
   const nextIndex = success ? Math.min(snap.index + 1, total - 1) : snap.index;

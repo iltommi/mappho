@@ -9,17 +9,17 @@ const BUILD_TIME = new Date(__BUILD_TIME__);
 const APP_SHA    = __GIT_SHA__;
 import { log, toggleLog } from './log.js';
 import { toggleFilter, closeFilter, getActiveFilterRange, setRangeInfoHandler, toDateStr } from './filter.js';
-import { listImages, listFolders, folderExists, fetchFileHead } from './pcloud.js';
+import { listImages, listFolders, folderExists, fetchFileHead, fetchFileRange } from './pcloud.js';
 import { extractEXIF, parseDateFromFilename } from './exif.js';
-import { extractMP4Meta, isVideo } from './mp4.js';
+import { extractMP4Meta, fetchMoov, isVideo } from './mp4.js';
 import { initMap, addMarker, bulkAddMarkers, removeMarker, clearMarkers, toggleHeatmap, getHeatmapActive, setMediaTypeFilter, getMediaTypeFilter, updateMarkerName, setMarkerGeotagHandler, setMarkerFixDateHandler, setMarkerFixTimeHandler, setMarkerIgnoreHandler, setMarkerBulkIgnoreHandler, getViewportBounds, browsePinsInView } from './map.js';
 import { searchLocation } from './geocode.js';
-import { openLazySlideshow, setGeotagHandler, setFixDateHandler, setFixTimeHandler, setIgnoreHandler, setEditHandler, setAfterDeleteCallback, updateCurrentSlideshowItem, refreshSlideshowImage, getCurrentSlideshowIndex, resumeAfterHandoff } from './slideshow.js';
+import { openLazySlideshow, setGeotagHandler, setFixDateHandler, setFixTimeHandler, setIgnoreHandler, setEditHandler, setAfterDeleteCallback, updateSlideshowItem, isSlideshowOpen, refreshSlideshowImage, getCurrentSlideshowIndex, resumeAfterHandoff } from './slideshow.js';
 import { openPhotoEdit, setPhotoEditProgressFn, setPhotoEditStatusFn, checkPendingPhotoEditResume } from './photoedit.js';
 import { checkPendingShare, listenForShares } from './import.js';
-import { startGeotagging, setGeotagStatusFn, setGeotagProgressFn, getPendingBulkGeotag, resumeBulkGeotag, discardPendingBulkGeotag } from './geotag.js';
+import { startGeotagging, setGeotagStatusFn, setGeotagProgressFn, checkPendingBulkGeotagResume } from './geotag.js';
 import { startFixDate, startFixTime, startBulkFixDate, setFixDateStatusFn, setFixDateProgressFn, setFixDateBriefStatusFn, setFixDateReloadCountsFn, checkPendingBulkFixDateResume } from './fixdate.js';
-import { openGrid, setBulkFixDateHandler, setBulkIgnoreHandler, setAfterBulkGeotagCallback, updateGridItem } from './grid.js';
+import { openGrid, setBulkFixDateHandler, setBulkIgnoreHandler, setAfterBulkEditCallback, updateGridItem, removeGridItem } from './grid.js';
 import { findMapphoRootIfExists, getMapphoRoot, loadOrganizeIndex, flushOrganizeIndex, organizeFile, resetOrganizeState, isHashOrganized, normHash } from './organize.js';
 import { applyVideoMeta } from './videometa.js';
 import { setIgnoredEntry, removeIgnoredEntry, applyIgnored } from './ignoremeta.js';
@@ -28,9 +28,12 @@ import { refreshLocations } from './locations.js';
 import { refreshFlags } from './flags.js';
 import { flushPhotoIndex, loadPhotoIndex, isCacheIncomplete, setCacheIncomplete } from './photoindex.js';
 import { startSyncTimer, flushAll } from './syncmanager.js';
-import { askResume, waitForVisible } from './confirm.js';
-import { getCached, putCached, bulkPutCached, getAllCached, clearAll, clearNonIgnored, putOrphan, bulkPutOrphans, countOrphans, countCached, countIgnored, getIgnoredPage, getAllIgnored, unignorePhoto, clearOrphans, getOrphansPage, getOrphansInRange, countOrphansInRange, countLocatedUndated, getLocatedUndatedPage, countAllNonIgnored, getAllNonIgnoredPage, getPositionAndDatePage, countGeotaggedInRange, ignorePhoto, deleteRecord, deleteOrphan, clearTextModelFiles, UNDATED_TS } from './db.js';
-import { distinctDayRanges, sameDayFromList } from './dayrange.js';
+import { askConfirm, waitForVisible } from './confirm.js';
+import { setStatusHandler } from './status.js';
+import { setEditAppliedHandler, isSaving } from './editqueue.js';
+import { isBackgroundSyncActive } from './backgroundsync.js';
+import { getCached, putCached, bulkPutCached, getAllCached, clearAll, clearNonIgnored, putOrphan, bulkPutOrphans, countOrphans, countCached, countIgnored, getIgnoredPage, getAllIgnored, unignorePhoto, clearOrphans, getOrphansPage, getOrphansInRange, countOrphansInRange, countLocatedUndated, getLocatedUndatedPage, countAllNonIgnored, getAllNonIgnoredPage, getPositionAndDatePage, countGeotaggedInRange, ignorePhoto, deleteRecord, deleteOrphan, clearTextModelFiles, UNDATED_TS, MIN_DATED_TS } from './db.js';
+import { distinctDayRanges, sameDayFromList, hasDate } from './dayrange.js';
 import './style.css';
 
 const authBtn = document.getElementById('auth-btn');
@@ -48,7 +51,7 @@ let sessionGeotagged = 0;
 let scanCancelled = false;
 let _rebuildSeenHashes = null; // Set<string> — active only during rebuildScan, deduplicates Photos/ by content hash
 let retryQueue = [];
-let retryContext = null; // { prevStats, prevTotal } from the scan that produced the queue
+let retryContext = null; // { prevStats, prevTotal, organizeRoot } from the scan that produced the queue
 // Stats shown in the Settings/Info popup.
 let topbarGeotagged      = 0;
 let topbarDated          = 0;
@@ -88,13 +91,34 @@ function handleEditResult(r, advance) {
   if (r.stale) {
     reloadTopbarCounts();
     showBriefStatus('⚠️ That photo no longer exists on pCloud — removed from your library.');
-  } else if (r.newFileid != null && r.newFileid !== r.oldFileid) {
-    // Keeps a grid sitting underneath this slideshow in sync — see
-    // updateGridItem's comment in grid.js for why this matters beyond looks.
-    updateGridItem(r.oldFileid, { fileid: r.newFileid, name: r.newName, ts: r.ts, lat: r.lat, lng: r.lng });
+  } else if (r.newFileid != null) {
+    syncOpenViews(r);
   }
+  // A date fix uploads with no view of its own on screen. If the user opened
+  // another slideshow meanwhile, don't replace it with the old one.
+  if (isSlideshowOpen()) { reloadTopbarCounts(); return; }
   advance();
 }
+
+// Points whatever is still showing an edited photo at its new fileid — see
+// updateGridItem's comment in grid.js for why this matters beyond looks.
+function syncOpenViews({ oldFileid, newFileid, newName, ts, lat, lng }) {
+  const patch = { fileid: newFileid, name: newName, ts, lat, lng };
+  // The hash changed with the content; undefined makes lookups use the cache.
+  updateGridItem(oldFileid, newFileid !== oldFileid ? { ...patch, hash: undefined } : patch);
+  updateSlideshowItem(oldFileid, patch);
+}
+
+// Single-photo edit handlers for slideshows that resume where they left off.
+const resumeAfterEdit = r => resumeAfterHandoff({
+  success: r.success, oldFileid: r.oldFileid, fileid: r.newFileid, name: r.newName, ts: r.ts, lat: r.lat, lng: r.lng,
+});
+const geotagThenResume = photo => startGeotagging(photo, r => handleEditResult(r, () => {
+  if (r.success) { sessionGeotagged++; reloadTopbarCounts(); showBriefStatus('📍 Location updated!'); }
+  resumeAfterEdit(r);
+}));
+const fixDateThenResume = photo => startFixDate(photo, r => handleEditResult(r, () => resumeAfterEdit(r)));
+const fixTimeThenResume = photo => startFixTime(photo, r => handleEditResult(r, () => resumeAfterEdit(r)));
 
 // Shared by every "problem" grid's setIgnoreHandler (single photo, via the
 // slideshow's ignore button) and setBulkIgnoreHandler (multiple, via the
@@ -105,6 +129,8 @@ async function ignoreOnePhoto(photo) {
   await ignorePhoto(photo.fileid);
   setIgnoredEntry(photo.fileid);
   removeMarker(photo.fileid);
+  removeGridItem(photo.fileid);
+  flushPhotoIndex();
   await reloadTopbarCounts();
 }
 
@@ -123,6 +149,8 @@ async function restoreOnePhoto(photo) {
   const rec = await unignorePhoto(photo.fileid);
   removeIgnoredEntry(photo.fileid);
   if (rec?.lat != null) addMarker(rec);
+  removeGridItem(photo.fileid);
+  flushPhotoIndex();
   await reloadTopbarCounts();
 }
 
@@ -202,7 +230,7 @@ const checkUpdateBtn = document.getElementById('check-update-btn');
 // below for the actual guarantee.
 const UPDATE_DOWNLOAD_TIMEOUT = 15000; // ms
 
-// The hard backstop: races the download against this local deadline so the
+// The hard backstop: gives up when nothing has arrived for this long, so the
 // update check is guaranteed to fail visibly (logged, falls back to opening
 // the release page) rather than hang indefinitely, regardless of what the
 // native call above is actually stuck on. There's no cancellation hook on
@@ -210,11 +238,17 @@ const UPDATE_DOWNLOAD_TIMEOUT = 15000; // ms
 // harmless since each attempt now downloads to its own uniquely-named file
 // (see apkName below) rather than a fixed path, so an abandoned attempt
 // finishing late can never collide with a fresh one's write.
+// Measured from the last progress, not the start: a slow connection can take
+// minutes over the whole APK without anything being wrong.
 const UPDATE_DOWNLOAD_WATCHDOG_MS = 20000; // ms
-function withDeadline(promise, ms, message) {
-  let timer;
-  const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), ms); });
-  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+function createWatchdog(ms, message) {
+  let timer, reject;
+  const expired = new Promise((_, rej) => { reject = rej; });
+  const kick = () => { clearTimeout(timer); timer = setTimeout(() => reject(new Error(message)), ms); };
+  return {
+    kick,
+    guard(promise) { kick(); return Promise.race([promise, expired]).finally(() => clearTimeout(timer)); },
+  };
 }
 
 // Guards against a second tap starting a second concurrent download while
@@ -278,14 +312,19 @@ checkUpdateBtn.addEventListener('click', async () => {
       showBriefStatus('Update available — downloading…', 60000);
       let listener = null;
       let lastContentLength = null;
+      let lastBytes = 0;
+      const watchdog = createWatchdog(UPDATE_DOWNLOAD_WATCHDOG_MS,
+        `Download stalled — nothing received for ${UPDATE_DOWNLOAD_WATCHDOG_MS / 1000}s`);
       try {
         const { uri: path } = await Filesystem.getUri({ path: apkName, directory: Directory.Cache });
         listener = await FileTransfer.addListener('progress', p => {
-          if (p.url !== apkUrl || !p.contentLength) return;
+          if (p.url !== apkUrl) return;
+          if (p.bytes > lastBytes) { lastBytes = p.bytes; watchdog.kick(); }
+          if (!p.contentLength) return;
           lastContentLength = p.contentLength;
           showBriefStatus(`Downloading update… ${Math.round((p.bytes / p.contentLength) * 100)}%`, 60000);
         });
-        const result = await withDeadline(
+        const result = await watchdog.guard(
           FileTransfer.downloadFile({
             url: apkUrl, path, progress: true,
             connectTimeout: UPDATE_DOWNLOAD_TIMEOUT, readTimeout: UPDATE_DOWNLOAD_TIMEOUT,
@@ -293,8 +332,6 @@ checkUpdateBtn.addEventListener('click', async () => {
             // UPDATE_DOWNLOAD_TIMEOUT.
             headers: { Connection: 'close' },
           }),
-          UPDATE_DOWNLOAD_WATCHDOG_MS,
-          `Download stalled — no response ${UPDATE_DOWNLOAD_WATCHDOG_MS / 1000}s after starting`,
         );
         if (!result.path) throw new Error('FileTransfer.downloadFile returned no path');
         // Belt-and-braces against installing a truncated/corrupt file (which
@@ -308,6 +345,7 @@ checkUpdateBtn.addEventListener('click', async () => {
         await Capacitor.Plugins.Downloader.installApk({ path: result.path });
       } catch (e) {
         log('Update download error', e.message);
+        showBriefStatus('Update download failed — opening it in the browser instead.', 8000);
         window.open(apkUrl, '_system');
       } finally {
         listener?.remove();
@@ -332,12 +370,16 @@ menuFab.addEventListener('click', (e) => {
 // Android hardware/gesture back: unwind the open view stack one level at a
 // time; only when nothing is left to close does it exit the app (registering
 // any backButton listener disables Capacitor's default exit behavior, so
-// this has to be done explicitly).
+// this has to be done explicitly). Exiting destroys the WebView and whatever is
+// running in it, so while something is, go to the background instead.
 App.addListener('backButton', () => {
-  if (!navBack()) App.exitApp().catch(() => {});
+  if (navBack()) return;
+  const working = scanOperationInProgress || isBackgroundSyncActive() || isSaving();
+  (working ? App.minimizeApp() : App.exitApp()).catch(() => {});
 });
 
 let pendingTfaToken = null;
+let tfaRejected     = false; // the last code failed, and with it maybe the token
 
 const FOLDERS_KEY = 'pcloud_folders';
 
@@ -383,7 +425,10 @@ function updateFolderBtn() {
   folderBtn.textContent = '📁 Folders';
 }
 
+let fpRenderId = 0; // so a slow listing can't land in a folder opened after it
+
 async function fpRender() {
+  const renderId = ++fpRenderId;
   const current = fpStack[fpStack.length - 1];
   fpBreadcrumb.textContent = current.name;
   fpBack.disabled = fpStack.length <= 1;
@@ -445,6 +490,7 @@ async function fpRender() {
   let subfolders;
   try {
     subfolders = await listFolders(current.id);
+    if (renderId !== fpRenderId) return;
   } catch (e) {
     loadingRow.textContent = `Error: ${e.message}`;
     return;
@@ -455,7 +501,12 @@ async function fpRender() {
     const row = document.createElement('button');
     row.className = 'fp-item';
     const checked = fpSelected.has(String(f.folderid));
-    row.innerHTML = `<span>${checked ? '☑' : '📁'} ${f.name}</span><span class="fp-item-arrow">›</span>`;
+    const nameEl = document.createElement('span');
+    nameEl.textContent = `${checked ? '☑' : '📁'} ${f.name}`;
+    const arrow = document.createElement('span');
+    arrow.className = 'fp-item-arrow';
+    arrow.textContent = '›';
+    row.append(nameEl, arrow);
     row.addEventListener('click', () => {
       fpStack.push({ id: f.folderid, name: f.name });
       fpRender();
@@ -501,7 +552,7 @@ async function openFolderPicker() {
   }
 }
 
-function closeFolderPicker() {
+async function closeFolderPicker() {
   folderPicker.style.display = 'none';
   viewClosed('folders');
   const folders = [...fpSelected.values()];
@@ -510,11 +561,17 @@ function closeFolderPicker() {
     return;
   }
   const oldIds = new Set(getSelectedFolders().map(f => f.id));
-  saveSelectedFolders(folders);
-  updateFolderBtn();
   const newIds = new Set(folders.map(f => f.id));
   const changed = oldIds.size !== newIds.size || [...oldIds].some(id => !newIds.has(id));
-  if (changed) runScan();
+  if (!changed) return;
+  const where = newIds.has(0) ? 'your ENTIRE pCloud'
+    : folders.length === 1 ? `“${folders[0].name}”` : `${folders.length} folders`;
+  const ok = await askConfirm(
+    `Scan ${where}? Photos and videos found there will be moved into Photos/ and renamed by date.`, 'Scan & move');
+  if (!ok) { showBriefStatus('Nothing scanned — keeping the previous selection.'); return; }
+  saveSelectedFolders(folders);
+  updateFolderBtn();
+  runScan();
 }
 
 fpBack.addEventListener('click', () => {
@@ -595,8 +652,7 @@ document.getElementById('use-token-btn').addEventListener('click', async () => {
   if (!token) { loginError.textContent = 'Please paste your auth token.'; return; }
   saveToken(token);
   showApp();
-  await startScan();
-  await checkPendingBulkResume();
+  await enterApp();
 });
 
 let statusHideTimer = null;
@@ -614,6 +670,8 @@ function setStatus(msg, timeoutMs = 6000) {
 }
 
 scanStatusEl.addEventListener('click', () => toggleLog());
+
+setStatusHandler(setStatus);
 
 setRangeInfoHandler(({ total, withLocation }) => {
   setStatus(`${total} photo${total === 1 ? '' : 's'} in range · ${withLocation} with location`);
@@ -787,6 +845,7 @@ locationSeg.addEventListener('click', e => {
     setLocationMode('viewport');
     locationPlaceSearch.style.display = 'none';
   } else {
+    if (_locationMode === 'viewport') setLocationMode('anywhere'); // until a place is picked
     locationPlaceSearch.style.display = '';
     locationPlaceInput.focus();
   }
@@ -929,7 +988,8 @@ let _searchModulesPromise = null;
 function loadSearchModules() {
   if (!_searchModulesPromise) {
     _searchModulesPromise = Promise.all([import('./textembed.js'), import('./embeddings.js'), import('./search.js')])
-      .then(([textembed, embeddings, search]) => ({ ...textembed, ...embeddings, ...search }));
+      .then(([textembed, embeddings, search]) => ({ ...textembed, ...embeddings, ...search }))
+      .catch(e => { _searchModulesPromise = null; throw e; }); // retry next time
   }
   return _searchModulesPromise;
 }
@@ -1018,7 +1078,7 @@ let _peopleSelected = new Map(); // id -> {id, name, count} — persists across 
 // derived UI, so nothing can drift out of sync.
 function updateSearchState() {
   const n = _peopleSelected.size;
-  const hasKind = !(mediaTypePhotos.checked && mediaTypeVideos.checked);
+  const hasKind = mediaTypePhotos.checked !== mediaTypeVideos.checked; // neither = no filter, like both
   const hasSearch = searchInput.value.trim().length > 0;
   const hasLocation = _locationMode !== 'anywhere';
   const hasDate = !!(dateFromInput.value || dateToInput.value);
@@ -1124,10 +1184,13 @@ function runTaggedSearch() {
   // A location, date or kind filter alone (nothing else selected) is a
   // valid, standalone search — the empty guard below only blocks a totally
   // criteria-less tap/Enter.
-  const hasKind = !(mediaTypePhotos.checked && mediaTypeVideos.checked);
+  const hasKind = mediaTypePhotos.checked !== mediaTypeVideos.checked; // neither = no filter, like both
   const hasLocation = _locationMode !== 'anywhere';
   const hasDate = !!(dateFromInput.value || dateToInput.value);
-  if (!_peopleSelected.size && !searchInput.value.trim() && !hasLocation && !hasDate && !hasKind) return;
+  if (!_peopleSelected.size && !searchInput.value.trim() && !hasLocation && !hasDate && !hasKind) {
+    showBriefStatus('Set at least one filter first.');
+    return;
+  }
   const query = {
     people: [..._peopleSelected.values()],
     searchText: searchInput.value,
@@ -1260,6 +1323,8 @@ function intersectHashSets(a, b) {
 // "mountains" + "snow"). Faces/embeddings entries are all joined to cached
 // photo records by content hash — the grid needs fileids for thumbnails, so
 // matches with no cached record are silently dropped.
+const MAX_SCENE_RESULTS = 200;
+
 async function openTaggedGrid(query = {}) {
   const { people = [], searchText = '', includePhotos = true, includeVideos = true, inViewport = false, regionBounds = null, regionLabel = '', fromTs = null, toTs = null } = query;
   let hashSet = null; // null = no constraint applied yet
@@ -1281,7 +1346,7 @@ async function openTaggedGrid(query = {}) {
     const ranked = await rankByQuery(searchText);
     if (!ranked.length) { showBriefStatus('Semantic search isn’t available yet — no embeddings synced from pCloud.'); return false; }
     scoreByHash = new Map(ranked.map(r => [r.hash, r.score]));
-    hashSet = intersectHashSets(hashSet, new Set(scoreByHash.keys()));
+    hashSet = intersectHashSets(hashSet, new Set(scoreByHash.keys())); // cut to the best matches below
     labelParts.push(`🔍 “${searchText.trim()}”`);
   }
   // Both checked (the default) or both unchecked both mean "no constraint" —
@@ -1311,13 +1376,11 @@ async function openTaggedGrid(query = {}) {
   // regionBounds, or a date range before calling this), but a bare
   // "everything in view/region/date range" search is a real case: fall
   // through to every cached record instead of bailing.
-  if (!hashSet && !bounds && !hasDateFilter) { showBriefStatus(`No photos found for ${label}.`); return false; }
+  if (!hashSet && !bounds && !hasDateFilter && !mediaTypeFilter) { showBriefStatus(`No photos found for ${label}.`); return false; }
   if (hashSet && !hashSet.size) { showBriefStatus(`No photos found for ${label}.`); return false; }
 
-  const byHash = new Map();
-  for (const r of await getAllCached()) {
-    if (r.hash != null && !r.ignored) byHash.set(String(r.hash), r);
-  }
+  const visible = (await getAllCached()).filter(r => !r.ignored);
+  const byHash = new Map(visible.filter(r => r.hash != null).map(r => [String(r.hash), r]));
   let items = [];
   let missing = 0;
   if (hashSet) {
@@ -1327,7 +1390,7 @@ async function openTaggedGrid(query = {}) {
     }
     if (missing) log('Tagged grid', `${label}: ${missing} of ${hashSet.size} entries have no cached record`);
   } else {
-    items = [...byHash.values()];
+    items = visible;
   }
   if (mediaTypeFilter) items = items.filter(r => isVideo(r.name) === (mediaTypeFilter === 'videos'));
   if (bounds) items = items.filter(r => r.lat != null && r.lng != null && bounds.contains([r.lat, r.lng]));
@@ -1336,15 +1399,17 @@ async function openTaggedGrid(query = {}) {
   if (!items.length) { showBriefStatus(`No cached photos for ${label} — run a scan or rebuild first.`); return false; }
   // Free-text search results are shown best-match-first; a plain people/
   // places selection stays chronological, matching every other grid in the app.
-  if (scoreByHash) items.sort((a, b) => (scoreByHash.get(String(b.hash)) ?? -1) - (scoreByHash.get(String(a.hash)) ?? -1));
+  // The cap comes after every other filter: scene scores have no absolute
+  // "good match" threshold, so the ranking covers the whole library.
+  if (scoreByHash) {
+    items.sort((a, b) => (scoreByHash.get(String(b.hash)) ?? -1) - (scoreByHash.get(String(a.hash)) ?? -1));
+    items = items.slice(0, MAX_SCENE_RESULTS);
+  }
   else items.sort((a, b) => (a.ts ?? Infinity) - (b.ts ?? Infinity));
 
-  setGeotagHandler(photo => startGeotagging(photo, r => handleEditResult(r, () => {
-    if (r.success) { sessionGeotagged++; reloadTopbarCounts(); showBriefStatus(`📍 Location updated!`); }
-    resumeAfterHandoff({ success: r.success, fileid: r.newFileid, name: r.newName, ts: r.ts, lat: r.lat, lng: r.lng });
-  })));
-  setFixDateHandler(photo => startFixDate(photo, r => handleEditResult(r, () => resumeAfterHandoff({ success: r.success, fileid: r.newFileid, name: r.newName, ts: r.ts }))));
-  setFixTimeHandler(photo => startFixTime(photo, r => handleEditResult(r, () => resumeAfterHandoff({ success: r.success, fileid: r.newFileid, name: r.newName, ts: r.ts }))));
+  setGeotagHandler(geotagThenResume);
+  setFixDateHandler(fixDateThenResume);
+  setFixTimeHandler(fixTimeThenResume);
   setIgnoreHandler(null);
   setBulkIgnoreHandler(null);
   // Replace the long-lived "Searching…" toast — it outlives the search by
@@ -1375,7 +1440,7 @@ async function openIgnoredGrid() {
       const ranges = distinctDayRanges(anchors);
       if (!ranges.length) return [];
       const all = await getAllIgnored();
-      return all.filter(p => p.ts != null && p.ts < UNDATED_TS && ranges.some(r => p.ts >= r.from && p.ts <= r.to));
+      return all.filter(p => hasDate(p.ts) && ranges.some(r => p.ts >= r.from && p.ts <= r.to));
     },
   });
   return true;
@@ -1410,7 +1475,7 @@ function refreshPeopleCount() {
 
 async function openDatedOrphanGrid() {
   const range = getActiveFilterRange();
-  const from = range?.from ?? 1;
+  const from = range?.from ?? MIN_DATED_TS;
   const to = range?.to ?? UNDATED_TS - 1;
   const total = await countOrphansInRange(from, to);
   if (!total) { showBriefStatus(range ? 'No dated photos without location in this date range.' : 'No dated photos without location.'); return false; }
@@ -1497,12 +1562,12 @@ async function openAllGrid() {
 
 // Photos with both a date and a location — the "Position & Date" row in Settings.
 async function openPositionAndDateGrid() {
-  const total = await countGeotaggedInRange(1, UNDATED_TS - 1);
+  const total = await countGeotaggedInRange(MIN_DATED_TS, UNDATED_TS - 1);
   if (!total) { showBriefStatus('No photos with both date and location.'); return false; }
   const fetcher = (offset, limit) => getPositionAndDatePage(offset, limit);
   async function reopenSlideshow() {
     const savedIdx = getCurrentSlideshowIndex();
-    const t = await countGeotaggedInRange(1, UNDATED_TS - 1);
+    const t = await countGeotaggedInRange(MIN_DATED_TS, UNDATED_TS - 1);
     if (!t) { showBriefStatus('No photos left with both date and location.'); return; }
     openLazySlideshow(fetcher, t, { startIndex: Math.min(savedIdx, t - 1) });
   }
@@ -1527,23 +1592,47 @@ function showApp() {
   authBtn.onclick = () => { closeInfoPopup(); logout(); location.reload(); };
 }
 
+const emailInput    = document.getElementById('email');
+const passwordInput = document.getElementById('password');
+
+// A different account needs its own password step and code.
+function resetTfa() {
+  pendingTfaToken = null;
+  tfaRejected = false;
+  totpInput.value = '';
+  totpInput.required = false;
+  totpInput.style.display = 'none';
+  document.getElementById('trust-device-label').style.display = 'none';
+}
+emailInput.addEventListener('input', resetTfa);
+passwordInput.addEventListener('input', resetTfa);
+dcRadios.forEach(r => r.addEventListener('change', resetTfa));
+
 loginForm.addEventListener('submit', async (e) => {
   e.preventDefault();
   loginBtn.disabled = true;
   loginBtn.textContent = 'Signing in…';
   loginError.textContent = '';
   try {
+    // The token from the password step expires, so after a rejected code get a
+    // fresh one and use it with the code just entered.
+    const retrying = tfaRejected;
+    if (retrying) { pendingTfaToken = null; tfaRejected = false; }
+    if (!pendingTfaToken) {
+      try {
+        await loginWithPassword(emailInput.value, passwordInput.value);
+      } catch (err) {
+        if (!(retrying && err instanceof TwoFactorRequired && err.tfaToken)) throw err;
+        pendingTfaToken = err.tfaToken;
+      }
+    }
     if (pendingTfaToken) {
-      await loginWithTFA(pendingTfaToken, totpInput.value, document.getElementById('trust-device').checked);
-    } else {
-      await loginWithPassword(
-        document.getElementById('email').value,
-        document.getElementById('password').value,
-      );
+      try {
+        await loginWithTFA(pendingTfaToken, totpInput.value, document.getElementById('trust-device').checked);
+      } catch (err) { tfaRejected = true; throw err; }
     }
     showApp();
-    await startScan();
-    await checkPendingBulkResume();
+    await enterApp();
   } catch (err) {
     if (err instanceof TwoFactorRequired) {
       pendingTfaToken = err.tfaToken;
@@ -1602,7 +1691,7 @@ async function startScan() {
     else if (p.lat != null) {
       geoToAdd.push(p);
       cachedGeo++;
-      if (!(p.ts > 0 && p.ts < UNDATED_TS)) cachedLocatedUndated++;
+      if (!hasDate(p.ts)) cachedLocatedUndated++;
     }
     else { toMigrate.push(p); if (p.ts != null) cachedDated++; else cachedUnknown++; }
   }
@@ -1657,21 +1746,11 @@ async function startScan() {
   startScanInProgress = false;
 }
 
-// Offers to pick a bulk geotag back up after an app kill the background-sync
-// service didn't manage to prevent (OS memory pressure can still win). Runs
-// after startScan so resumeBulkGeotag's cache lookups have something to find.
-async function checkPendingBulkGeotagResume() {
-  const pending = getPendingBulkGeotag(); // array of { lat, lng, fileids } batches
-  const total = pending?.reduce((n, b) => n + (b.fileids?.length ?? 0), 0) ?? 0;
-  if (!total) return;
-  const resume = await askResume(total, 'bulk geotag');
-  if (!resume) { discardPendingBulkGeotag(); return; }
-  await resumeBulkGeotag(() => reloadTopbarCounts());
-}
-
-// Checked together at every startup entry point.
+// Offers to pick interrupted bulk work back up after an app kill the
+// background-sync service didn't manage to prevent (OS memory pressure can
+// still win). Runs after startScan so the cache lookups have something to find.
 async function checkPendingBulkResume() {
-  await checkPendingBulkGeotagResume();
+  await checkPendingBulkGeotagResume(() => reloadTopbarCounts());
   await checkPendingBulkFixDateResume(() => reloadTopbarCounts());
   await checkPendingPhotoEditResume(() => reloadTopbarCounts());
   // Not a resume in the same sense as the three above (nothing was
@@ -1773,6 +1852,7 @@ async function rebuildScan() {
   setCacheIncomplete(true); // cleared below; stays set if the app is killed midway
   await Promise.all([clearNonIgnored(), clearOrphans()]);
   clearMarkers();
+  closeFilter(); // clearMarkers dropped the date filter; don't leave its panel showing one
 
   // Process files for EXIF — already in Photos/, do not re-organise.
   _organizeRoot = null;
@@ -1874,7 +1954,7 @@ async function processFile(file, stats) {
     const isHeic = /\.heic$/i.test(file.name);
     const isMP4  = isVideo(file.name);
     if (isMP4) {
-      const buf = await fetchFileHead(file.fileid);
+      const buf = await fetchMoov(await fetchFileHead(file.fileid), (from, to) => fetchFileRange(file.fileid, from, to));
       if (buf) log(`${file.name}`, `buffer: ${buf.byteLength}B`);
       exif = extractMP4Meta(buf);
       if (!exif.ts) { const ts = parseDateFromFilename(file.name); if (ts) exif.ts = ts; }
@@ -1934,18 +2014,16 @@ async function scan() {
   log('Discovery done', `${total} JPEG files`);
   setProgress(0);
 
-  // Initialise organize index before Phase 2 so each processFile can move files immediately.
+  // Initialise organize index before Phase 2 so each processFile can move files
+  // immediately. If it can't be loaded, stop: files cached without being
+  // organized would be skipped by every later scan.
   _organizeRoot = null;
-  try {
-    const root = await getMapphoRoot();
-    resetOrganizeState();
-    setStatus('Loading Photos index…', 0);
-    await loadOrganizeIndex(root, n => setStatus(`Loading Photos index… ${n} entries`, 0));
-    _organizeRoot = root;
-    log('Organize', `index ready — ${total} files to process`);
-  } catch (e) {
-    log('Organize init error', `${e.message} — organizing disabled for this scan`);
-  }
+  const organizeRoot = await getMapphoRoot();
+  resetOrganizeState();
+  setStatus('Loading Photos index…', 0);
+  await loadOrganizeIndex(organizeRoot, n => setStatus(`Loading Photos index… ${n} entries`, 0));
+  _organizeRoot = organizeRoot;
+  log('Organize', `index ready — ${total} files to process`);
 
   // Phase 2: process with accurate progress bar
   const failedFiles = [];
@@ -1955,10 +2033,8 @@ async function scan() {
   await Promise.all(pool);
 
   // Schedule uploads for hash index and photo index, then force-flush immediately.
-  if (_organizeRoot) {
-    flushOrganizeIndex();
-    flushPhotoIndex(_organizeRoot);
-  }
+  flushOrganizeIndex();
+  flushPhotoIndex(organizeRoot);
   _organizeRoot = null;
   flushAll().catch(e => log('Sync flush error', e.message));
 
@@ -1976,9 +2052,9 @@ async function scan() {
   }
 
   if (failedFiles.length > 0) {
-    log('Scan errors', `${failedFiles.length} files failed to download`);
+    log('Scan errors', `${failedFiles.length} files failed`);
     retryQueue = failedFiles;
-    retryContext = { prevStats: { ...stats }, prevTotal: total };
+    retryContext = { prevStats: { ...stats }, prevTotal: total, organizeRoot };
     updateRetryBtn();
     showRetryDialog(failedFiles);
   }
@@ -2016,7 +2092,11 @@ async function processFiles(files, total, stats, pool, inFlight, failedFiles) {
       stats.scanned++;
       setScanStatus(stats.scanned, stats.geotagged, stats.dated, total, stats.cached);
 
-      const p = processFile(file, stats).then(ok => {
+      // One file's error (say, a failed rename) must not end the whole scan.
+      const p = processFile(file, stats).catch(e => {
+        log(`${file.name} ERROR`, e.message);
+        return false;
+      }).then(ok => {
         if (!ok) failedFiles.push(file);
 
         recentOutcomes.push(ok);
@@ -2065,7 +2145,7 @@ function showRetryDialog(files) {
   dialog.id = 'retry-dialog';
   dialog.innerHTML = `
     <div id="retry-box">
-      <p>${files.length} file${files.length > 1 ? 's' : ''} failed to download and were skipped.</p>
+      <p>${files.length} file${files.length > 1 ? 's' : ''} failed and ${files.length > 1 ? 'were' : 'was'} skipped.</p>
       <div id="retry-actions">
         <button id="retry-yes">Retry</button>
         <button id="retry-copy">Copy list</button>
@@ -2106,16 +2186,20 @@ function showRetryDialog(files) {
     stopScanBtn.disabled = false;
     stopScanBtn.textContent = '■';
     setProgress((stats.completed / total) * 100);
+    _organizeRoot = ctx?.organizeRoot ?? null;
     try {
       await processFiles(files, total, stats, pool, inFlight, stillFailed);
       await Promise.all(pool);
     } finally {
+      _organizeRoot = null;
+      flushOrganizeIndex();
+      flushPhotoIndex();
       stopScanBtn.style.display = 'none';
       scanOperationInProgress = false;
     }
     await reloadTopbarCounts();
     retryQueue = stillFailed;
-    retryContext = stillFailed.length > 0 ? { prevStats: { ...stats }, prevTotal: total } : null;
+    retryContext = stillFailed.length > 0 ? { prevStats: { ...stats }, prevTotal: total, organizeRoot: ctx?.organizeRoot } : null;
     updateRetryBtn();
     if (stillFailed.length === 0) { setProgress(100); setTimeout(() => setProgress(0), 1000); }
     else setProgress((stats.completed / total) * 100);
@@ -2128,19 +2212,17 @@ async function main() {
   handleCallback();
   startSyncTimer();
   initMap();
-  setAfterDeleteCallback(() => reloadTopbarCounts());
-  setAfterBulkGeotagCallback(() => reloadTopbarCounts());
+  setAfterDeleteCallback(fileid => { removeGridItem(fileid); flushPhotoIndex(); reloadTopbarCounts(); });
+  setAfterBulkEditCallback(() => reloadTopbarCounts());
+  setEditAppliedHandler(syncOpenViews);
   document.getElementById('retry-info-btn').addEventListener('click', () => {
     closeInfoPopup();
     if (retryQueue.length > 0) showRetryDialog(retryQueue);
   });
 
-  setGeotagHandler(photo => startGeotagging(photo, r => handleEditResult(r, () => {
-    if (r.success) { sessionGeotagged++; reloadTopbarCounts(); showBriefStatus(`📍 Location updated!`); }
-    resumeAfterHandoff({ success: r.success, fileid: r.newFileid, name: r.newName, ts: r.ts, lat: r.lat, lng: r.lng });
-  })));
-  setFixDateHandler(photo => startFixDate(photo, r => handleEditResult(r, () => resumeAfterHandoff({ success: r.success, fileid: r.newFileid, name: r.newName, ts: r.ts }))));
-  setFixTimeHandler(photo => startFixTime(photo, r => handleEditResult(r, () => resumeAfterHandoff({ success: r.success, fileid: r.newFileid, name: r.newName, ts: r.ts }))));
+  setGeotagHandler(geotagThenResume);
+  setFixDateHandler(fixDateThenResume);
+  setFixTimeHandler(fixTimeThenResume);
   setBulkFixDateHandler((photos, cb) => startBulkFixDate(photos, cb));
   setGeotagStatusFn(setStatus);
   setGeotagProgressFn(setProgress);
@@ -2151,30 +2233,10 @@ async function main() {
   setPhotoEditStatusFn(setStatus);
   setPhotoEditProgressFn(setProgress);
   setEditHandler((photo, thumbSrc) => {
-    openPhotoEdit(photo, thumbSrc, async ({ newFileid, newName, newHash, thumbSrc: newThumb }) => {
-      // Migrate the cache record to the new fileid — overwriteFile replaced the
-      // file, so a stale record would 2009-purge on the next thumbnail load.
-      try {
-        if (newFileid !== photo.fileid) {
-          const cached = await getCached(photo.fileid);
-          await deleteRecord(photo.fileid);
-          await deleteOrphan(photo.fileid);
-          const hash = newHash ?? cached?.hash ?? null;
-          if (cached) await putCached({ ...cached, fileid: newFileid, name: newName, hash });
-          if (!cached || cached.lat == null) await putOrphan({ fileid: newFileid, name: newName, ts: cached?.ts ?? photo.ts, hash });
-          if (cached?.lat != null) {
-            removeMarker(photo.fileid);
-            addMarker({ fileid: newFileid, name: newName, lat: cached.lat, lng: cached.lng, ts: cached.ts });
-          }
-          // Grid tiles are only this photo's rendered pixels, not just its
-          // identity — pass the freshly-edited thumbnail so it doesn't sit
-          // there stale until the grid is fully reopened.
-          updateGridItem(photo.fileid, { fileid: newFileid, name: newName, hash }, newThumb);
-        }
-      } catch (e) {
-        log('Photo edit cache update error', e.message);
-      }
-      updateCurrentSlideshowItem({ fileid: newFileid, name: newName, ts: photo.ts });
+    openPhotoEdit(photo, thumbSrc, ({ newFileid, newThumb }) => {
+      // Cache, marker, grid and slideshow already point at the new fileid (see
+      // applyPhotoEditToPhoto and syncOpenViews); what's left is the pixels.
+      updateGridItem(newFileid, {}, newThumb);
       refreshSlideshowImage(newFileid, newThumb);
       reloadTopbarCounts();
       flushPhotoIndex();
@@ -2184,15 +2246,12 @@ async function main() {
   // Live "go check now" signal for a share arriving while already running —
   // checkPendingBulkResume's own checkPendingShare call is what actually
   // covers cold start (see MediaExchangePlugin's handleOnNewIntent comment).
-  listenForShares(() => reloadTopbarCounts());
+  listenForShares(() => appReady, () => reloadTopbarCounts());
 
   // Handlers for map marker slideshow.
-  setMarkerGeotagHandler(photo => startGeotagging(photo, r => handleEditResult(r, () => {
-    if (r.success) { sessionGeotagged++; reloadTopbarCounts(); showBriefStatus(`📍 Location updated!`); }
-    resumeAfterHandoff({ success: r.success, fileid: r.newFileid, name: r.newName, ts: r.ts, lat: r.lat, lng: r.lng });
-  })));
-  setMarkerFixDateHandler(photo => startFixDate(photo, r => handleEditResult(r, () => resumeAfterHandoff({ success: r.success, fileid: r.newFileid, name: r.newName, ts: r.ts }))));
-  setMarkerFixTimeHandler(photo => startFixTime(photo, r => handleEditResult(r, () => resumeAfterHandoff({ success: r.success, fileid: r.newFileid, name: r.newName, ts: r.ts }))));
+  setMarkerGeotagHandler(geotagThenResume);
+  setMarkerFixDateHandler(fixDateThenResume);
+  setMarkerFixTimeHandler(fixTimeThenResume);
   setMarkerIgnoreHandler(ignoreOnePhoto);
   setMarkerBulkIgnoreHandler(bulkIgnorePhotos);
 
@@ -2203,9 +2262,16 @@ async function main() {
     return; // login form is shown
   }
 
+  await enterApp();
+}
+
+// Everything that follows a successful sign-in, however it happened.
+let appReady = false;
+async function enterApp() {
   await startScan();
-  await checkPendingBulkResume();
   setupFacesResumeSync();
+  appReady = true;
+  await checkPendingBulkResume();
 }
 
 const FACES_RESUME_COOLDOWN_MS = 2 * 60 * 1000; // avoid re-checking on every brief app-switch

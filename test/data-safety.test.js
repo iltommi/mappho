@@ -158,6 +158,28 @@ describe('organize index', () => {
   });
 });
 
+test('importing a photo already in the library keeps one copy', async () => {
+  const existing = add({ folder: 3, name: 'a.jpg', hash: 'null-hash' });
+  h.idb.set('null-hash', { hash: 'null-hash', fileid: existing, folderid: 3, name: 'a.jpg' });
+  vi.doMock('../src/pcloud.js', async importOriginal => ({
+    ...await importOriginal(), uploadFile: async (folder, name) => add({ folder, name, hash: 'null-hash' }),
+  }));
+  try {
+    const { importNewFile } = await import('../src/organize.js');
+    const r = await importNewFile({ buf: new ArrayBuffer(1), filename: 'copy.jpg', ts: TS });
+    expect(r).toMatchObject({ fileid: existing, duplicate: true });
+    expect([...h.files.keys()]).toEqual([existing]);
+  } finally { vi.doUnmock('../src/pcloud.js'); }
+});
+
+test('a hand-set video date reaches the sidecar without losing its location', async () => {
+  add({ folder: 1, name: 'temporary-meta.json', body: JSON.stringify({ version: 1, entries: { 7: { lat: 1, lng: 2, ts: 3 } } }) });
+  const { setVideoMetaEntry } = await import('../src/videometa.js');
+  await setVideoMetaEntry(7, { ts: 99, dateFixed: true });
+  await (await import('../src/syncmanager.js')).flushAll();
+  expect(remoteJson('temporary-meta.json').entries[7]).toEqual({ lat: 1, lng: 2, ts: 99, dateFixed: true });
+});
+
 describe('sidecar files', () => {
   const remote = { version: 1, entries: { 1: { lat: 1, lng: 1, ts: 1 } } };
 

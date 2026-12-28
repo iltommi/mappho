@@ -3,10 +3,12 @@ import { getFileStat, downloadFullFile, overwriteFile, copyFile, uploadFile, del
 import { heicToJpeg, injectExif, fetchHeicExifForPreserve } from './exif.js';
 import { isVideo } from './mp4.js';
 import { removeMarker, addMarker } from './map.js';
-import { getMapphoRoot, getMapphoMonthFolder, syncMapphoOnEdit, ensureOrganizeIndex } from './organize.js';
-import { updateCurrentSlideshowItem } from './slideshow.js';
-import { getCached, putCached, putOrphan, deleteRecord, deleteOrphan, UNDATED_TS } from './db.js';
-import { createStepProgress, createEditQueue } from './editqueue.js';
+import { getMapphoRoot, getMapphoMonthFolder, syncMapphoOnEdit, ensureOrganizeIndex, isHashOrganized, normHash } from './organize.js';
+import { getCached, putCached, putOrphan, deleteRecord, deleteOrphan } from './db.js';
+import { hasDate } from './dayrange.js';
+import { setVideoMetaEntry } from './videometa.js';
+import { flushPhotoIndex } from './photoindex.js';
+import { createStepProgress, createEditQueue, trackSave } from './editqueue.js';
 import { log } from './log.js';
 import { viewOpened, viewClosed } from './nav.js';
 
@@ -156,6 +158,12 @@ let fixDatePhotos  = null; // bulk mode
 let fixDateOnDone  = null;
 let _lastFixDateTs = null; // ts of the last successfully saved fix-date
 
+const timeStr = ts => new Date(ts).toTimeString().slice(0, 8); // HH:MM:SS
+
+// The time input has no seconds. Keep the photo's own, so shots from one
+// minute stay in order and don't compete for the same file name.
+const withSeconds = (hhmm, ts) => (hasDate(ts) ? `${hhmm}:${timeStr(ts).slice(6)}` : hhmm);
+
 function showFixDateBar() {
   fixDateBar.style.display = 'flex';
   document.body.classList.add('action-bar-open');
@@ -223,7 +231,7 @@ async function applyFixDateToPhoto(photo, ts) {
   let syncedName = null;
   if (isMP4) {
     log('Fix date', 'stat (mp4)');
-    const { hash } = await getFileStat(fileid).catch(() => ({}));
+    const { hash } = await withStaleCheck(fileid, () => getFileStat(fileid));
     newHash = hash ?? null;
     log('Fix date', 'sync organize');
     syncedName = await syncMapphoOnEdit({ oldHash: newHash, newFileid: fileid, newHash, ts });
@@ -232,7 +240,7 @@ async function applyFixDateToPhoto(photo, ts) {
     log('Fix date', 'extract HEIC meta');
     const preserveFrom = await withStaleCheck(fileid, () => fetchHeicExifForPreserve(fileid));
     log('Fix date', 'stat (heic)');
-    const { hash: oldHash } = await getFileStat(fileid).catch(() => ({}));
+    const { hash: oldHash } = await withStaleCheck(fileid, () => getFileStat(fileid));
     log('Fix date', 'download HEIC');
     const heicBuf = await withStaleCheck(fileid, () => downloadFullFile(fileid));
     setStep('process');
@@ -254,12 +262,16 @@ async function applyFixDateToPhoto(photo, ts) {
     syncedName = await syncMapphoOnEdit({ oldHash, newFileid, newHash, ts, newName });
   } else {
     log('Fix date', 'stat (jpeg)');
-    const stat = await getFileStat(fileid).catch(() => ({}));
+    // Not optional: without the old hash the index, faces, etc. would keep
+    // pointing at a file this edit replaces.
+    const stat = await withStaleCheck(fileid, () => getFileStat(fileid));
     const oldHash = stat.hash ?? null;
 
-    // Determine whether the file moves to a different month folder.
+    // Determine whether the file moves to a different month folder. Only for
+    // files the index tracks: syncMapphoOnEdit is what removes the original
+    // after the copy, and it ignores the others, which would leave both.
     const rootFolderId = await getMapphoRoot();
-    const targetFolderId = (stat.parentfolderid != null && ts != null)
+    const targetFolderId = (isHashOrganized(normHash(oldHash)) && stat.parentfolderid != null && ts != null)
       ? await getMapphoMonthFolder(rootFolderId, ts).catch(() => null)
       : null;
 
@@ -316,8 +328,11 @@ async function applyFixDateToPhoto(photo, ts) {
   // Photos without GPS live in both stores; without this the photo would
   // drop out of the no-location lists until the next app restart re-migrates it.
   if (!cached || cached.lat == null) await putOrphan({ fileid: newFileid, name: canonicalName, ts, hash: newHash ?? cached?.hash ?? null, rotation: cached?.rotation ?? null });
+  // A video's date can't be written into the file, so record it in the sidecar
+  // or a rebuild would bring the old one back.
+  if (isMP4) await setVideoMetaEntry(fileid, { lat: cached?.lat ?? null, lng: cached?.lng ?? null, ts, dateFixed: true });
   log('Fix date', `done → newFileid=${newFileid} name=${canonicalName}`);
-  return { oldFileid: fileid, newFileid, newName: canonicalName, ts, lat: cached?.lat ?? null, lng: cached?.lng ?? null };
+  return { oldFileid: fileid, newFileid, newName: canonicalName, ts, lat: cached?.lat ?? null, lng: cached?.lng ?? null, rotation: cached?.rotation ?? null };
 }
 
 export function startFixDate(photo, onDone) {
@@ -325,7 +340,7 @@ export function startFixDate(photo, onDone) {
   fixDatePhoto  = photo;
   fixDatePhotos = null;
   fixDateOnDone = onDone;
-  const hasOwnDate = photo.ts && photo.ts > 0 && photo.ts < UNDATED_TS;
+  const hasOwnDate = hasDate(photo.ts);
   const seed = hasOwnDate ? new Date(photo.ts) : (_lastFixDateTs ? new Date(_lastFixDateTs) : new Date());
   fixDateInput.value     = toDateStr(seed.getTime());
   fixDateInputsEl.style.display  = 'flex';
@@ -345,7 +360,7 @@ export function startFixTime(photo, onDone) {
   fixDatePhoto  = photo;
   fixDatePhotos = null;
   fixDateOnDone = onDone;
-  const hasOwnDate = photo.ts && photo.ts > 0 && photo.ts < UNDATED_TS;
+  const hasOwnDate = hasDate(photo.ts);
   const seed = hasOwnDate ? new Date(photo.ts) : (_lastFixDateTs ? new Date(_lastFixDateTs) : new Date());
   fixDateTimeInput.value = seed.toTimeString().slice(0, 5);
   fixDateInputsEl.style.display  = 'flex';
@@ -418,14 +433,14 @@ fixDateSaveBtn.addEventListener('click', () => {
   let ts;
   if (mode === 'time') {
     if (!fixDateTimeInput.value) return;
-    const hasOwnDate = photo.ts && photo.ts > 0 && photo.ts < UNDATED_TS;
+    const hasOwnDate = hasDate(photo.ts);
     const existingDate = hasOwnDate ? toDateStr(photo.ts) : toDateStr(Date.now());
-    ts = new Date(`${existingDate}T${fixDateTimeInput.value}`).getTime();
+    ts = new Date(`${existingDate}T${withSeconds(fixDateTimeInput.value, photo.ts)}`).getTime();
   } else {
     if (!fixDateInput.value) return;
-    const hasOwnDate = mode === 'date' && photo.ts && photo.ts > 0 && photo.ts < UNDATED_TS;
+    const hasOwnDate = mode === 'date' && hasDate(photo.ts);
     const existingTime = hasOwnDate
-      ? new Date(photo.ts).toTimeString().slice(0, 5)
+      ? timeStr(photo.ts)
       : (fixDateTimeInput.value || '12:00');
     ts = new Date(`${fixDateInput.value}T${existingTime}`).getTime();
   }
@@ -436,16 +451,18 @@ fixDateSaveBtn.addEventListener('click', () => {
 });
 
 async function _runFixDate(photo, ts, onDone, mode = 'date') {
+  _statusFn?.('📅 Saving…', 0);
   try {
-    const r = await applyFixDateToPhoto(photo, ts);
-    if (r.lat != null && r.newFileid !== r.oldFileid) {
+    const r = await trackSave(applyFixDateToPhoto(photo, ts));
+    if (r.lat != null) {
       removeMarker(r.oldFileid);
-      addMarker({ fileid: r.newFileid, name: r.newName, lat: r.lat, lng: r.lng, ts: r.ts });
+      addMarker({ fileid: r.newFileid, name: r.newName, lat: r.lat, lng: r.lng, ts: r.ts, rotation: r.rotation });
     }
-    updateCurrentSlideshowItem({ fileid: r.newFileid, name: r.newName, ts: r.ts });
+    flushPhotoIndex();
     _lastFixDateTs = ts;
+    _briefStatusFn?.('📅 Saved');
     await _reloadCountsFn?.().catch(e => log('Fix date', `reloadTopbarCounts error: ${e.message}`));
-    onDone?.(r);
+    onDone?.({ success: true, ...r });
   } catch (e) {
     log('Fix date error', e.message);
     // A stale photo's record is already purged (see applyFixDateToPhoto) —
@@ -464,8 +481,8 @@ async function _runFixDate(photo, ts, onDone, mode = 'date') {
 function computeTsFor(mode, params) {
   if (mode === 'shift')    return photo => photo.ts + params.deltaMs;
   if (mode === 'keeptime') return photo => {
-    const hasOwnDate = photo.ts && photo.ts > 0 && photo.ts < UNDATED_TS;
-    const existingTime = hasOwnDate ? new Date(photo.ts).toTimeString().slice(0, 5) : '12:00';
+    const hasOwnDate = hasDate(photo.ts);
+    const existingTime = hasOwnDate ? timeStr(photo.ts) : '12:00';
     return new Date(`${params.dateStr}T${existingTime}`).getTime();
   };
   return () => params.ts; // 'fixed'
@@ -506,7 +523,7 @@ const fixdateQueue = createEditQueue({
 function enqueueBulkFixDate(list, mode, params, cb) {
   let effectiveList = list, skipped = 0;
   if (mode === 'shift') {
-    effectiveList = list.filter(p => p.ts && p.ts > 0 && p.ts < UNDATED_TS);
+    effectiveList = list.filter(p => hasDate(p.ts));
     skipped = list.length - effectiveList.length;
   }
   if (!effectiveList.length) {

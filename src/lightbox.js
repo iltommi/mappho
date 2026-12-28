@@ -8,7 +8,7 @@ const img  = document.getElementById('lightbox-img');
 
 let pz = null;
 let wheelHandler = null;
-let currentFileid = null;
+let loadId = 0; // bumped on every load and on close, so a late response is ignored
 
 // px — matches the slideshow's own swipe-to-navigate threshold (touchend
 // handler, dragging branch) so a swipe feels the same in both places.
@@ -46,10 +46,10 @@ function initPanzoom() {
 }
 
 function close() {
+  loadId++;
   el.classList.remove('open', 'loading');
   img.onload = null;
   img.src = '';
-  currentFileid = null;
   _tapN = 0; _tapT = 0;
   destroyPanzoom();
   viewClosed('lightbox');
@@ -101,7 +101,7 @@ el.addEventListener('pointerup', e => { if (e.target === el) close(); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape' && el.classList.contains('open')) close(); });
 
 function loadImage(fileid, name) {
-  currentFileid = fileid;
+  const id = ++loadId;
   el.classList.add('loading');
   img.alt = name;
   img.onload = null;
@@ -109,12 +109,14 @@ function loadImage(fileid, name) {
   destroyPanzoom();
 
   fetchThumbSrc(fileid, '2048x2048').then(src => {
+    if (id !== loadId) return;
     el.classList.remove('loading');
     if (src) {
       img.onload = () => initPanzoom();
       img.src = src;
     }
   }).catch(() => {
+    if (id !== loadId) return;
     el.classList.remove('loading');
   });
 }

@@ -25,6 +25,7 @@ const SWIPE_THRESHOLD = 50;
 let photos  = [];
 let current = 0;
 let reqId   = 0;
+let refreshList = null; // re-reads the list from the map
 
 function updateCounter() {
   counterEl.textContent = `${current + 1} / ${photos.length}`;
@@ -89,9 +90,9 @@ thumbImg.addEventListener('pointerup', e => {
   if (Math.abs(dy) > SWIPE_THRESHOLD && Math.abs(dy) > Math.abs(dx) && dy < 0) {
     // Swipe up ("pull up"): open the grid view of every photo currently
     // loaded in the bar — capture the list before close() clears it.
-    const list = photos;
+    const list = photos, refresh = refreshList;
     close();
-    openGridFromPhotos(list);
+    openGridFromPhotos(list, refresh);
   } else if (Math.abs(dx) > SWIPE_THRESHOLD && Math.abs(dx) > Math.abs(dy)) {
     navigate(dx < 0 ? 1 : -1);
   } else if (dx * dx + dy * dy < 100) {
@@ -105,8 +106,9 @@ thumbImg.addEventListener('pointerup', e => {
 
 thumbImg.addEventListener('pointercancel', () => { touching = false; });
 
-export function openPinBar(photoList, startIndex = 0) {
+export function openPinBar(photoList, startIndex, refresh) {
   if (!photoList.length) return;
+  refreshList = refresh;
   photos  = photoList;
   current = Math.min(Math.max(0, startIndex), photos.length - 1);
   el.classList.add('open');

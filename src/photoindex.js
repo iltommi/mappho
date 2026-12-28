@@ -2,6 +2,7 @@ import { uploadJsonToFolder, downloadJsonFile, statByPath, isNotFoundError } fro
 import { getMapphoRoot } from './organize.js';
 import { getAllCached, bulkPutCached } from './db.js';
 import { scheduleUpload } from './syncmanager.js';
+import { isVideo } from './mp4.js';
 import { log } from './log.js';
 
 const FILENAME       = 'index.json';
@@ -17,7 +18,7 @@ export function setCacheIncomplete(on) {
   else localStorage.removeItem(INCOMPLETE_KEY);
 }
 
-// Schedules a pCloud upload of all non-ignored cache entries.
+// Schedules a pCloud upload of all cache entries.
 // The upload runs on the next syncmanager tick or when flushAll() is called.
 export function flushPhotoIndex(rootFolderId = null) {
   scheduleUpload('photoindex', async () => {
@@ -27,9 +28,8 @@ export function flushPhotoIndex(rootFolderId = null) {
     const all = await getAllCached();
     // Again, in case an erase/rebuild started while the cache was being read.
     if (isCacheIncomplete()) return;
-    const entries = all
-      .filter(r => !r.ignored)
-      .map(({ fileid, name, lat, lng, ts, hash, rotation }) => ({ fileid, name, lat, lng, ts, hash, rotation }));
+    const entries = all.map(({ fileid, name, lat, lng, ts, hash, rotation, ignored }) =>
+      ({ fileid, name, lat, lng, ts, hash, rotation, ...(ignored ? { ignored: 1 } : {}) }));
     const folderId = rootFolderId ?? await getMapphoRoot();
     await uploadJsonToFolder(folderId, FILENAME, JSON.stringify({ version: 1, entries }));
     log('PhotoIndex', `saved ${entries.length} entries`);
@@ -45,7 +45,9 @@ export async function loadPhotoIndex() {
     const data = await downloadJsonFile(meta.fileid);
     if (!Array.isArray(data?.entries)) throw new Error('malformed index.json');
     const have    = new Set((await getAllCached()).map(r => r.fileid));
-    const missing = data.entries.filter(e => !have.has(e.fileid));
+    const missing = data.entries.filter(e => !have.has(e.fileid))
+      // Same clean-up as db.js's version 12 migration, for older backups.
+      .map(e => (e.ts < 0 && isVideo(e.name) ? { ...e, ts: null } : e));
     await bulkPutCached(missing);
     setCacheIncomplete(false);
     log('PhotoIndex', `restored ${missing.length} of ${data.entries.length} entries`);

@@ -1,4 +1,10 @@
-import { UNDATED_TS } from './db.js';
+import { UNDATED_TS, MIN_DATED_TS } from './db.js';
+
+// Whether ts is a real date: not null, the UNDATED_TS sentinel, or a zero left
+// behind by an unset clock. Dates before 1970 are negative and valid.
+export function hasDate(ts) {
+  return !!ts && ts >= MIN_DATED_TS && ts < UNDATED_TS;
+}
 
 // [start, end] ms bounds of the local calendar day containing ts.
 export function localDayBounds(ts) {
@@ -18,7 +24,7 @@ export function localDayBounds(ts) {
 export function distinctDayRanges(anchors) {
   const dayRanges = new Map(); // local midnight ts -> {from, to}
   for (const a of anchors) {
-    if (a.ts == null || a.ts >= UNDATED_TS) continue;
+    if (!hasDate(a.ts)) continue;
     const { from, to } = localDayBounds(a.ts);
     dayRanges.set(from, { from, to });
   }
@@ -32,6 +38,6 @@ export function sameDayFromList(list) {
   return anchors => {
     const ranges = distinctDayRanges(anchors);
     if (!ranges.length) return [];
-    return list.filter(p => p.ts != null && p.ts < UNDATED_TS && ranges.some(r => p.ts >= r.from && p.ts <= r.to));
+    return list.filter(p => hasDate(p.ts) && ranges.some(r => p.ts >= r.from && p.ts <= r.to));
   };
 }

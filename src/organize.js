@@ -1,5 +1,7 @@
 import { listImages, listFolders, createFolderIfNotExists, renameFile, deleteFile, uploadFile, getFileStat, listFileNames, uploadJsonToFolder } from './pcloud.js';
-import { clearMapphoIndex, bulkPutMapphoIndex, putMapphoIndexEntry, deleteMapphoIndexEntry, getAllMapphoIndex, UNDATED_TS } from './db.js';
+import { clearMapphoIndex, bulkPutMapphoIndex, putMapphoIndexEntry, deleteMapphoIndexEntry, getAllMapphoIndex } from './db.js';
+import { hasDate } from './dayrange.js';
+import { renameEmbeddingHash } from './embeddingalias.js';
 import { renameFacesEntry, removeFacesEntry } from './faces.js';
 import { renameFlagEntry, removeFlagEntry } from './flags.js';
 import { renameLocationsEntry, removeLocationsEntry } from './locations.js';
@@ -244,15 +246,15 @@ async function _organizeFileLocked(record, rootFolderId) {
   // Double-check inside the lock (another concurrent processFile may have just organized this hash)
   if (hash && _hashMap.has(hash)) return null;
 
-  const hasDate = record.ts != null && record.ts > 0;
+  const dated = hasDate(record.ts);
   const hasGps  = record.lat != null;
 
-  const folderId = hasDate
+  const folderId = dated
     ? await getMapphoMonthFolder(rootFolderId, record.ts)
     : await getMapphoUnknownFolder(rootFolderId);
 
   const inFolder = await namesInFolder(folderId);
-  const name = hasDate
+  const name = dated
     ? nextName(record.ts, extOf(record.name), inFolder)
     : nextNameForUnknown(record.name, extOf(record.name), inFolder);
 
@@ -284,14 +286,14 @@ export async function importNewFile({ buf, filename, ts }) {
 async function _importNewFileLocked({ buf, filename, ts }) {
   if (!_indexReady) await loadIndexLocked();
   const rootFolderId = await getMapphoRoot();
-  const hasDate = ts != null && ts > 0;
+  const dated = hasDate(ts);
 
-  const folderId = hasDate
+  const folderId = dated
     ? await getMapphoMonthFolder(rootFolderId, ts)
     : await getMapphoUnknownFolder(rootFolderId);
 
   const inFolder = await namesInFolder(folderId);
-  const wanted = hasDate
+  const wanted = dated
     ? nextName(ts, extOf(filename), inFolder)
     : nextNameForUnknown(filename, extOf(filename), inFolder);
 
@@ -301,6 +303,16 @@ async function _importNewFileLocked({ buf, filename, ts }) {
   inFolder.add(name);
 
   const hash = normHash(rawHash);
+  // pCloud's hash can only be known after uploading, so an identical photo is
+  // detected here and the new copy removed — once the existing one is
+  // confirmed to still be there.
+  const existing = hash && _hashMap.get(hash);
+  if (existing && existing.fileid !== fileid && await getFileStat(existing.fileid).then(() => true, () => false)) {
+    await deleteFile(fileid);
+    _takenNames.delete(name);
+    inFolder.delete(name);
+    return { fileid: existing.fileid, name: existing.name, hash, duplicate: true };
+  }
   if (hash) {
     _hashMap.set(hash, { fileid, folderid: folderId, name });
     _hashDirty = true;
@@ -371,8 +383,8 @@ async function _syncMapphoOnEditLocked({ oldHash, newFileid, newHash, ts, newNam
     if (!existing) return;
 
     const rootFolderId = await getMapphoRoot();
-    const hasDate      = ts != null && ts > 0 && ts < UNDATED_TS;
-    const monthFolderId = hasDate
+    const dated = hasDate(ts);
+    const monthFolderId = dated
       ? await getMapphoMonthFolder(rootFolderId, ts)
       : await getMapphoUnknownFolder(rootFolderId);
 
@@ -408,6 +420,7 @@ async function _syncMapphoOnEditLocked({ oldHash, newFileid, newHash, ts, newNam
         .catch(e => log('Flags sync error', e.message));
       await renameLocationsEntry(oldHash, { newHash, name: keptName })
         .catch(e => log('Locations sync error', e.message));
+      renameEmbeddingHash(oldHash, newHash);
       return keptName;
     } else {
       // Different folder — move to the correct month and give it a date-based name.
@@ -419,7 +432,7 @@ async function _syncMapphoOnEditLocked({ oldHash, newFileid, newHash, ts, newNam
       const ext = extOf(newName ?? existing.name);
       const inFolder = await namesInFolder(monthFolderId);
       const keepName = newName ?? existing.name;
-      const targetName = hasDate ? nextName(ts, ext, inFolder)
+      const targetName = dated ? nextName(ts, ext, inFolder)
         : inFolder.has(keepName) ? nextNameForUnknown(keepName, ext, inFolder)
         : keepName;
       const fileToMove = newFileid !== existing.fileid ? newFileid : existing.fileid;
@@ -438,13 +451,14 @@ async function _syncMapphoOnEditLocked({ oldHash, newFileid, newHash, ts, newNam
       }
       _hashDirty = true;
       flushOrganizeIndex();
-      const facesPath = `${hasDate ? monthPathOf(ts) : UNKNOWN_DATE_FOLDER}/${targetName}`;
+      const facesPath = `${dated ? monthPathOf(ts) : UNKNOWN_DATE_FOLDER}/${targetName}`;
       await renameFacesEntry(oldHash, { newHash, name: targetName, path: facesPath })
         .catch(e => log('Faces sync error', e.message));
       await renameFlagEntry(oldHash, { newHash, name: targetName, path: facesPath })
         .catch(e => log('Flags sync error', e.message));
       await renameLocationsEntry(oldHash, { newHash, name: targetName, path: facesPath })
         .catch(e => log('Locations sync error', e.message));
+      renameEmbeddingHash(oldHash, newHash);
       return targetName;
     }
   } catch (e) {

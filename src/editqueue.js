@@ -11,6 +11,20 @@ import { log } from './log.js';
 // kind of edit that flows through here.
 export const BULK_CONCURRENCY = 2;
 
+// Called with every successfully edited item, so views still showing it can
+// switch to its new fileid. Registered by main.js.
+let editAppliedHandler = null;
+export function setEditAppliedHandler(fn) { editAppliedHandler = fn; }
+
+// Single-photo saves running outside a queue. The back button checks this
+// before exiting the app, which would cut them off halfway.
+let activeSaves = 0;
+export function isSaving() { return activeSaves > 0; }
+export async function trackSave(promise) {
+  activeSaves++;
+  try { return await promise; } finally { activeSaves--; }
+}
+
 // Drives a 0-100 progress bar through 3 stages (download/process/upload) for
 // a single item's edit. Download and EXIF-rewrite have no byte-level
 // progress of their own, so those two just jump to a checkpoint; only the
@@ -109,15 +123,18 @@ export function createEditQueue(config) {
     legacyToParams = () => null,
   } = config;
 
-  function save(batches) {
+  // Interrupted batches the user answered "Later" to: kept in storage next to
+  // whatever this session queues, and offered again on the next launch.
+  let deferred = [];
+
+  function save(active) {
+    const batches = [...deferred, ...active];
     try {
       if (batches.length) localStorage.setItem(storageKey, JSON.stringify(batches));
       else localStorage.removeItem(storageKey);
     } catch {}
   }
-  function clear() {
-    try { localStorage.removeItem(storageKey); } catch {}
-  }
+  function clear() { save([]); }
   function getPending() {
     try {
       const raw = localStorage.getItem(storageKey);
@@ -132,7 +149,6 @@ export function createEditQueue(config) {
       });
     } catch { return null; }
   }
-  function discardPending() { clear(); }
 
   const queue = []; // batches not yet started: { list, params, cb, skipped }
   let running = false;
@@ -217,10 +233,11 @@ export function createEditQueue(config) {
           log('Edit queue', item.name);
           try {
             const r = await apply(item, params);
-            if (r.lat != null && r.newFileid !== r.oldFileid) {
+            if (r.lat != null) {
               removeMarker(r.oldFileid);
-              addMarker({ fileid: r.newFileid, name: r.newName, lat: r.lat, lng: r.lng, ts: r.ts });
+              addMarker({ fileid: r.newFileid, name: r.newName, lat: r.lat, lng: r.lng, ts: r.ts, rotation: r.rotation });
             }
+            editAppliedHandler?.(r);
             results.push({ photo: item, result: r });
             ok++;
           } catch (e) {
@@ -307,10 +324,11 @@ export function createEditQueue(config) {
     const pending = getPending();
     const total = pending?.reduce((n, b) => n + (b.fileids?.length ?? 0), 0) ?? 0;
     if (!total) return;
-    const doResume = await askResume(total, resumeLabel);
-    if (!doResume) { discardPending(); return; }
+    const answer = await askResume(total, resumeLabel);
+    if (answer === 'later') { deferred = pending; return; }
+    if (answer === 'discard') { clear(); return; }
     await resume(reloadFn);
   }
 
-  return { enqueue, getPending, discardPending, resume, checkPendingResume };
+  return { enqueue, checkPendingResume };
 }

@@ -44,7 +44,12 @@ vpVideo.addEventListener('error', () => {
   showError(err ? (MEDIA_ERROR_MESSAGES[err.code] ?? `Playback error (code ${err.code}).`) : 'Playback error.');
 });
 
+// Bumped on every load and on close, so a video whose URL arrives late doesn't
+// start playing over another one or with the player closed.
+let loadId = 0;
+
 function close() {
+  loadId++;
   vpVideo.pause();
   vpVideo.src = '';
   player.classList.remove('open');
@@ -120,14 +125,19 @@ player.addEventListener('pointerup', e => {
 player.addEventListener('pointercancel', () => { _vpTapN = 0; });
 
 async function loadVideoContent(fileid) {
+  const id = ++loadId;
   vpVideo.src = '';
   vpLoad.textContent = 'Loading…';
   vpLoad.style.display = '';
   try {
-    vpVideo.src = await fetchVideoSrc(fileid);
+    const src = await fetchVideoSrc(fileid);
+    if (id !== loadId) return;
+    vpVideo.src = src;
     vpVideo.play().then(() => {
+      if (id !== loadId) return;
       vpLoad.style.display = 'none';
     }).catch(e => {
+      if (id !== loadId) return;
       if (vpVideo.error) return; // the 'error' listener already showed a message
       // Autoplay can be blocked (e.g. the user gesture window lapsed during
       // the network fetch above) without the file itself being at fault —
@@ -137,7 +147,7 @@ async function loadVideoContent(fileid) {
       showError(`Could not play: ${e.message}`);
     });
   } catch (e) {
-    showError(`Error: ${e.message}`);
+    if (id === loadId) showError(`Error: ${e.message}`);
   }
 }
 

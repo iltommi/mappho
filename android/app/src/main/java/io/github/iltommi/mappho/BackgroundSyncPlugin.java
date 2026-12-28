@@ -39,6 +39,7 @@ public class BackgroundSyncPlugin extends Plugin {
 
     @PluginMethod
     public void update(PluginCall call) {
+        if (!BackgroundSyncService.running) { call.reject("service not running"); return; }
         startOrUpdate(call);
     }
 
@@ -48,8 +49,20 @@ public class BackgroundSyncPlugin extends Plugin {
         Intent intent = new Intent(ctx, BackgroundSyncService.class);
         intent.putExtra(BackgroundSyncService.EXTRA_TITLE, call.getString("title", "Mappho"));
         intent.putExtra(BackgroundSyncService.EXTRA_BODY, call.getString("body", "Syncing photos…"));
-        ContextCompat.startForegroundService(ctx, intent);
-        call.resolve();
+        try {
+            ContextCompat.startForegroundService(ctx, intent);
+            call.resolve();
+        } catch (IllegalStateException e) {
+            // Android 12+ refuses this from the background.
+            call.reject(e.getMessage());
+        }
+    }
+
+    // The activity is going away and the WebView running the job with it.
+    @Override
+    protected void handleOnDestroy() {
+        getContext().stopService(new Intent(getContext(), BackgroundSyncService.class));
+        super.handleOnDestroy();
     }
 
     @PluginMethod

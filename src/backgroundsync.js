@@ -16,6 +16,7 @@ const BackgroundSync = registerPlugin('BackgroundSync');
 // service down out from under the other — the exact bug two concurrent
 // geotag batches had before they got a shared queue, just one level up.
 let refCount = 0;
+export function isBackgroundSyncActive() { return refCount > 0; }
 
 // Generous — start() legitimately waits on a user-answered permission dialog
 // the first time, which has no fixed upper bound. This is only a backstop

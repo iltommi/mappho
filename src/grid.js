@@ -1,8 +1,11 @@
 import { fetchThumbSrc, deleteFile, downloadFullFile, getFileStat, getPublicLink, bufToBase64 } from './pcloud.js';
 import { isVideo } from './mp4.js';
-import { openLazySlideshow, setCloseHandler, confirmVideoShare, SMALL_VIDEO_THRESHOLD } from './slideshow.js';
+import { openLazySlideshow, setHandoffHandler, isShareCancel, confirmVideoShare, SMALL_VIDEO_THRESHOLD } from './slideshow.js';
 import { startBulkGeotagging } from './geotag.js';
-import { deleteRecord, deleteOrphan, UNDATED_TS } from './db.js';
+import { deleteRecord, deleteOrphan } from './db.js';
+import { hasDate } from './dayrange.js';
+import { flushPhotoIndex } from './photoindex.js';
+import { showStatus } from './status.js';
 import { removeMarker } from './map.js';
 import { removeVideoMetaEntry } from './videometa.js';
 import { removeOrganizedEntry } from './organize.js';
@@ -68,7 +71,7 @@ function scrubDateLabel(frac) {
   if (!items.length) return '';
   const idx = Math.min(items.length - 1, Math.max(0, Math.round(frac * (items.length - 1))));
   const ts = items[idx]?.ts;
-  if (ts == null || ts <= 0 || ts >= UNDATED_TS) return 'No date';
+  if (!hasDate(ts)) return 'No date';
   return monthYearFmt.format(new Date(ts));
 }
 
@@ -138,6 +141,7 @@ export function setBulkIgnoreHandler(fn, { icon = '🚫', title = 'Ignore' } = {
   bulkIgnoreHandler = fn;
   bulkIgnoreBtn.textContent = icon;
   bulkIgnoreBtn.title = title;
+  bulkIgnoreBtn.setAttribute('aria-label', title);
 }
 
 // After a bulk action: bring the grid back via `reopen` when one is wired,
@@ -149,12 +153,10 @@ function reopenOrRestore(reopen) {
   Promise.resolve(reopen()).then(opened => { if (opened === false) restoreTop(); });
 }
 
-// Bulk geotag is triggered straight from grid.js (startBulkGeotagging is
-// imported directly from geotag.js, not proxied through main.js like fix-date
-// is), so unlike bulk fix-date there's no natural place for it to refresh the
-// Settings counters itself. Mirrors slideshow.js's setAfterDeleteCallback.
-let afterBulkGeotagCb = null;
-export function setAfterBulkGeotagCallback(fn) { afterBulkGeotagCb = fn; }
+// Called after a bulk geotag, date fix or delete, to refresh the Settings
+// counters. Mirrors slideshow.js's setAfterDeleteCallback.
+let afterBulkEditCb = null;
+export function setAfterBulkEditCallback(fn) { afterBulkEditCb = fn; }
 
 const PAGE_SIZE  = 60;
 const THUMB_SIZE = '256x256';
@@ -273,6 +275,10 @@ function close({ restoreParent = true } = {}) {
 }
 closeBtn.addEventListener('click', () => close());
 
+// The grid stays open under the slideshow (z-index 3500 vs 4000), so a plain
+// dismissal just reveals it. Flows that need the map take it down for real.
+setHandoffHandler(() => { if (el.classList.contains('open')) close({ restoreParent: false }); });
+
 function tileAt(index) {
   return track.children[index] ?? null;
 }
@@ -294,6 +300,12 @@ export function updateGridItem(oldFileid, patch, thumbSrc) {
   if (!tile) return;
   tile._item = items[idx];
   if (thumbSrc) tile._img.src = thumbSrc;
+}
+
+// Drops a photo deleted or ignored from the slideshow on top of this grid.
+export function removeGridItem(fileid) {
+  const idx = items.findIndex(it => it.fileid === fileid);
+  if (idx !== -1) dropTile(tileAt(idx), idx);
 }
 
 function updateBulkBar() {
@@ -350,7 +362,7 @@ bulkGeotagBtn.addEventListener('click', () => {
   const reopen = reopenFn;
   close({ restoreParent: false });
   startBulkGeotagging(photos, ({ success, count, failed }) => {
-    if (success) { log('Bulk geotag', `tagged ${count}${failed ? `, ${failed} failed` : ''}`); afterBulkGeotagCb?.(); }
+    if (success) { log('Bulk geotag', `tagged ${count}${failed ? `, ${failed} failed` : ''}`); afterBulkEditCb?.(); }
     reopenOrRestore(reopen);
   });
 });
@@ -412,7 +424,7 @@ bulkFixDateBtn.addEventListener('click', () => {
   const reopen = reopenFn;
   close({ restoreParent: false });
   bulkFixDateHandler(photos, ({ success, count, failed }) => {
-    if (success) log('Bulk fix date', `dated ${count}${failed ? `, ${failed} failed` : ''}`);
+    if (success) { log('Bulk fix date', `dated ${count}${failed ? `, ${failed} failed` : ''}`); afterBulkEditCb?.(); }
     reopenOrRestore(reopen);
   });
 });
@@ -437,6 +449,7 @@ bulkShareBtn.addEventListener('click', async () => {
   const writtenPaths = [];
   const fileUris = [];
   const publicLinks = [];
+  let missed = 0;
   try {
     for (let i = 0; i < all.length; i++) {
       const item = all[i];
@@ -465,7 +478,7 @@ bulkShareBtn.addEventListener('click', async () => {
         }
       } else {
         const src = await fetchThumbSrc(item.fileid, '2048x2048');
-        if (!src) { log('Bulk share', `${item.name}: thumb fetch returned null`); continue; }
+        if (!src) { log('Bulk share', `${item.name}: thumb fetch returned null`); missed++; continue; }
         const b64 = src.slice(src.indexOf(',') + 1);
         const path = `${item.fileid}_${item.name.replace(/\.heic$/i, '.jpg')}`;
         const written = await Filesystem.writeFile({ path, data: b64, directory: Directory.Cache });
@@ -474,6 +487,7 @@ bulkShareBtn.addEventListener('click', async () => {
       }
     }
 
+    if (missed) showStatus(`⚠️ ${missed} photo${missed === 1 ? '' : 's'} could not be loaded and won't be shared.`, 6000);
     if (fileUris.length || publicLinks.length) {
       const sharePayload = { dialogTitle: `Share ${all.length} item${all.length > 1 ? 's' : ''}` };
       if (fileUris.length) sharePayload.files = fileUris;
@@ -481,7 +495,10 @@ bulkShareBtn.addEventListener('click', async () => {
       await Share.share(sharePayload);
     }
   } catch (e) {
-    if (e.name !== 'AbortError') log('Bulk share error', e.message ?? String(e));
+    if (!isShareCancel(e)) {
+      log('Bulk share error', e.message ?? String(e));
+      showStatus(`❌ Share failed: ${e.message ?? e}`);
+    }
   } finally {
     for (const path of writtenPaths) Filesystem.deleteFile({ path, directory: Directory.Cache }).catch(() => {});
     bulkShareBtn.disabled    = false;
@@ -539,6 +556,9 @@ bulkDeleteBtn.addEventListener('click', async () => {
   // hidden parent popup in between would only flash it.
   close({ restoreParent: false });
   log('Bulk delete', `deleted ${ok}${failed ? `, ${failed} failed` : ''}`);
+  showStatus(failed ? `🗑 Deleted ${ok}/${photos.length} — ${failed} failed` : `🗑 Deleted ${ok} photo${ok === 1 ? '' : 's'}`);
+  flushPhotoIndex();
+  afterBulkEditCb?.();
   reopenOrRestore(reopen);
 });
 
@@ -548,6 +568,13 @@ function purgeStaleFile(tile) {
   const { fileid } = tile._item;
   const idx = tileIndex(tile);
   if (idx === -1) return;
+  dropTile(tile, idx);
+  removeMarker(fileid);
+  Promise.all([deleteRecord(fileid), deleteOrphan(fileid)]).catch(() => {});
+  log('Purged stale file', fileid);
+}
+
+function dropTile(tile, idx) {
   // Shift down selection indices for items after the removed tile.
   const shifted = new Set();
   for (const i of selected) {
@@ -559,14 +586,11 @@ function purgeStaleFile(tile) {
   items.splice(idx, 1);
   tile.remove();
   if (total != null) total--;
-  // The purged row is deleted from the DB below, so everything after it shifts
+  // The row leaves the underlying list too, so everything after it shifts
   // down by one — without this the next page fetch would skip an item.
   offset = Math.max(0, offset - 1);
   updateCount();
   updateBulkBar();
-  removeMarker(fileid);
-  Promise.all([deleteRecord(fileid), deleteOrphan(fileid)]).catch(() => {});
-  log('Purged stale file', fileid);
 }
 
 async function loadThumb(tile, attempt = 0) {
@@ -644,13 +668,7 @@ function makeTile(item) {
     const idx = tileIndex(tile);
     if (idx === -1) return;
     if (selectMode) { toggleTileSelected(tile, idx); return; }
-    const fetcher = fetchPageFn, seed = items, t = total;
-    // Grid view (z-index 3500) stays open underneath the slideshow (4000).
-    // On a plain dismissal the slideshow just hides, revealing the grid as-is.
-    // On a handoff to geotag/fix-date the map needs to be fully visible, so
-    // tear the grid down for real in that case.
-    setCloseHandler(({ handoff }) => { if (handoff) close({ restoreParent: false }); });
-    openLazySlideshow(fetcher, t, { startIndex: idx, seedItems: seed });
+    openLazySlideshow(fetchPageFn, total, { startIndex: idx, seedItems: items });
   });
   thumbObserver.observe(tile);
   return tile;
@@ -659,17 +677,23 @@ function makeTile(item) {
 async function loadNextPage() {
   if (done || loadingPage || !fetchPageFn) return;
   loadingPage = true;
+  const fetcher = fetchPageFn;
   try {
-    const page = await fetchPageFn(offset, PAGE_SIZE);
-    offset += page.length;
-    if (page.length < PAGE_SIZE) done = true;
+    const rows = await fetcher(offset, PAGE_SIZE);
+    if (fetchPageFn !== fetcher) return; // closed or reopened meanwhile
+    offset += rows.length;
+    if (rows.length < PAGE_SIZE) done = true;
+    // Removing a photo steps the offset back, which for a list that doesn't
+    // itself shrink returns one we already have.
+    const have = new Set(items.map(it => it.fileid));
+    const page = rows.filter(p => !have.has(p.fileid));
     items.push(...page);
     const frag = document.createDocumentFragment();
     page.forEach(item => frag.appendChild(makeTile(item)));
     track.appendChild(frag);
     updateCount();
   } finally {
-    loadingPage = false;
+    if (fetchPageFn === fetcher) loadingPage = false;
     updateScrubber();
   }
 }
@@ -699,6 +723,7 @@ export async function openGrid(fetchPage, totalCount, { reopen = null, title = '
   items        = [];
   offset       = 0;
   done         = false;
+  loadingPage  = false;
   track.innerHTML = '';
   updateCount();
   setSelectMode(false);

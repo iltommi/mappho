@@ -15,6 +15,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 // Mappho registered as an ACTION_SEND/ACTION_SEND_MULTIPLE target for
 // image/*, so another app (Gallery, Files, ...) can share photos *into*
@@ -26,12 +28,8 @@ import java.util.List;
 // nothing usable) nor Samsung Gallery (doesn't expose ACTION_EDIT to other
 // apps at all) honored the "hand the edited file back to the calling app"
 // half of the contract, regardless of whether the staged file was a private
-// FileProvider cache file or a proper MediaStore row. Exporting for
-// external editing now goes out via the same plain ACTION_SEND path as the
-// slideshow's existing Share button (see externaledit.js), which is
-// universally supported; getting the edited result back into Mappho is
-// this plugin's getPendingShare/handleOnNewIntent below, same as any other
-// incoming share.
+// FileProvider cache file or a proper MediaStore row. A photo
+// edited elsewhere comes back in as an ordinary incoming share.
 @CapacitorPlugin(name = "MediaExchange")
 public class MediaExchangePlugin extends Plugin {
 
@@ -39,7 +37,16 @@ public class MediaExchangePlugin extends Plugin {
     // A share intent can arrive before any JS listener exists to hear about
     // it (cold start — see class doc on handleOnNewIntent below), so this is
     // a pull, not just an event.
-    private List<JSObject> pendingShare;
+    // Guarded by `this`; shares add to it, so a second one doesn't replace a
+    // first that hasn't been picked up yet.
+    private final List<JSObject> pendingShare = new ArrayList<>();
+    private int unreadable = 0;
+
+    private static final String EXTRA_HANDLED = "io.github.iltommi.mappho.SHARE_HANDLED";
+
+    // Shared files can be large or come from the network (a cloud gallery), so
+    // they're read off the main thread.
+    private final ExecutorService reader = Executors.newSingleThreadExecutor();
 
     // Covers both cold start and warm resume with one override: BridgeActivity's
     // load() (called from onCreate, before the WebView has loaded any JS)
@@ -53,6 +60,10 @@ public class MediaExchangePlugin extends Plugin {
         if (intent == null) return;
         String action = intent.getAction();
         if (!Intent.ACTION_SEND.equals(action) && !Intent.ACTION_SEND_MULTIPLE.equals(action)) return;
+        // Reopening from Recents, or recreating the activity, delivers the
+        // original share again.
+        if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+            || intent.getBooleanExtra(EXTRA_HANDLED, false)) return;
         String type = intent.getType();
         if (type == null || !type.startsWith("image/")) return;
 
@@ -65,6 +76,12 @@ public class MediaExchangePlugin extends Plugin {
             if (list != null) uris.addAll(list);
         }
         if (uris.isEmpty()) return;
+        intent.putExtra(EXTRA_HANDLED, true);
+        reader.execute(() -> readShared(uris, type));
+    }
+
+    private void readShared(List<Uri> uris, String type) {
+        int failed = 0;
 
         List<JSObject> received = new ArrayList<>();
         ContentResolver resolver = getContext().getContentResolver();
@@ -76,13 +93,15 @@ public class MediaExchangePlugin extends Plugin {
                 item.put("filename", filenameFromUri(resolver, uri));
                 item.put("mimeType", type);
                 received.add(item);
-            } catch (Exception ignored) {
-                // Skip whatever couldn't be read; the rest of the share still goes through.
+            } catch (Exception | OutOfMemoryError e) {
+                failed++; // reported by getPendingShare; the rest still goes through
             }
         }
-        if (received.isEmpty()) return;
 
-        pendingShare = received;
+        synchronized (this) {
+            pendingShare.addAll(received);
+            unreadable += failed;
+        }
         notifyListeners("shareReceived", new JSObject());
     }
 
@@ -90,12 +109,20 @@ public class MediaExchangePlugin extends Plugin {
     public void getPendingShare(PluginCall call) {
         JSObject ret = new JSObject();
         JSArray items = new JSArray();
-        if (pendingShare != null) {
+        synchronized (this) {
             for (JSObject item : pendingShare) items.put(item);
-            pendingShare = null;
+            ret.put("unreadable", unreadable);
+            pendingShare.clear();
+            unreadable = 0;
         }
         ret.put("items", items);
         call.resolve(ret);
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        reader.shutdown();
+        super.handleOnDestroy();
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────────

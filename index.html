@@ -7,8 +7,8 @@
 <meta name="theme-color" content="#16213e" />
 </head>
 <body>
-  <button id="menu-fab" style="display:none" title="Menu">☰</button>
-  <button id="layers-btn" style="display:none" title="Map options"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#e2e8f0" stroke-width="2" stroke-linecap="round"><line x1="4" y1="7" x2="20" y2="7"/><circle cx="9" cy="7" r="2.6" fill="#1e293b"/><line x1="4" y1="12" x2="20" y2="12"/><circle cx="15" cy="12" r="2.6" fill="#1e293b"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="8" cy="17" r="2.6" fill="#1e293b"/></svg></button>
+  <button id="menu-fab" style="display:none" title="Menu" aria-label="Menu">☰</button>
+  <button id="layers-btn" style="display:none" title="Map options" aria-label="Map options"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="#e2e8f0" stroke-width="2" stroke-linecap="round"><line x1="4" y1="7" x2="20" y2="7"/><circle cx="9" cy="7" r="2.6" fill="#1e293b"/><line x1="4" y1="12" x2="20" y2="12"/><circle cx="15" cy="12" r="2.6" fill="#1e293b"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="8" cy="17" r="2.6" fill="#1e293b"/></svg></button>
 
   <div id="login-overlay">
     <form id="login-form">
@@ -54,20 +54,20 @@
       <option value="365">1 year</option>
     </select>
     <div id="filter-nav-row" style="display:none">
-      <button id="filter-prev-btn">‹</button>
+      <button id="filter-prev-btn" aria-label="Earlier">‹</button>
       <span id="filter-range-val" class="filter-val"></span>
-      <button id="filter-next-btn">›</button>
+      <button id="filter-next-btn" aria-label="Later">›</button>
     </div>
-    <button id="filter-close-btn" title="Close">✕</button>
+    <button id="filter-close-btn" title="Close" aria-label="Close">✕</button>
   </div>
   <div id="map"></div>
-  <button id="pin-browse-btn" style="display:none" title="Browse photos in view">🖼️</button>
+  <button id="pin-browse-btn" style="display:none" title="Browse photos in view" aria-label="Browse photos in view">🖼️</button>
   <div id="pin-bar">
     <div id="pin-bar-counter"></div>
     <div id="pin-bar-thumb-wrap">
-      <button id="pin-bar-prev">&#8249;</button>
+      <button id="pin-bar-prev" aria-label="Previous photo">&#8249;</button>
       <img id="pin-bar-thumb" alt="" />
-      <button id="pin-bar-next">&#8250;</button>
+      <button id="pin-bar-next" aria-label="Next photo">&#8250;</button>
     </div>
   </div>
   <div id="grid-view">
@@ -75,7 +75,7 @@
       <button id="grid-select-btn">☑ Select</button>
       <button id="grid-sameday-btn" disabled style="display:none">Same day</button>
       <span id="grid-count"></span>
-      <button id="grid-close">✕</button>
+      <button id="grid-close" aria-label="Close">✕</button>
     </div>
     <div id="grid-scroll">
       <div id="grid-track"></div>
@@ -85,20 +85,20 @@
     <div id="grid-bulk-bar" style="display:none">
       <span id="grid-bulk-count"></span>
       <div id="grid-bulk-actions">
-        <button id="grid-bulk-geotag" disabled title="Set location">📍</button>
-        <button id="grid-bulk-fixdate" disabled title="Set date">📅</button>
-        <button id="grid-bulk-share" disabled title="Share">📤</button>
-        <button id="grid-bulk-ignore" disabled title="Ignore">🚫</button>
-        <button id="grid-bulk-delete" disabled title="Delete">🗑</button>
-        <button id="grid-bulk-cancel" title="Cancel">✕</button>
+        <button id="grid-bulk-geotag" disabled title="Set location" aria-label="Set location">📍</button>
+        <button id="grid-bulk-fixdate" disabled title="Set date" aria-label="Set date">📅</button>
+        <button id="grid-bulk-share" disabled title="Share" aria-label="Share">📤</button>
+        <button id="grid-bulk-ignore" disabled title="Ignore" aria-label="Ignore">🚫</button>
+        <button id="grid-bulk-delete" disabled title="Delete" aria-label="Delete">🗑</button>
+        <button id="grid-bulk-cancel" title="Cancel" aria-label="Cancel">✕</button>
       </div>
     </div>
   </div>
   <div id="slideshow">
-    <button id="ss-close">✕</button>
-    <button id="ss-faces-btn" style="display:none" title="Show people">👥</button>
+    <button id="ss-close" aria-label="Close">✕</button>
+    <button id="ss-faces-btn" style="display:none" title="Show people" aria-label="Show people">👥</button>
     <div id="ss-img-wrap">
-      <button id="ss-prev">&#8249;</button>
+      <button id="ss-prev" aria-label="Previous photo">&#8249;</button>
       <div id="ss-track">
         <div class="ss-pane"><img id="ss-img-prev" alt="" /></div>
         <div class="ss-pane">
@@ -109,22 +109,22 @@
         </div>
         <div class="ss-pane"><img id="ss-img-next" alt="" /></div>
       </div>
-      <button id="ss-next">&#8250;</button>
+      <button id="ss-next" aria-label="Next photo">&#8250;</button>
     </div>
     <div id="ss-footer">
       <div id="ss-counter"></div>
       <p id="ss-caption"></p>
       <div id="ss-footer-btns">
-        <button id="ss-geotag-btn" style="display:none" title="Set location">📍</button>
-        <button id="ss-fixdate-btn" style="display:none" title="Fix date">📅</button>
-        <button id="ss-fixtime-btn" style="display:none" title="Fix time">🕐</button>
-        <button id="ss-edit-btn" style="display:none" title="Edit photo">✏️</button>
-        <button id="ss-exif-btn" title="EXIF">ℹ</button>
-        <button id="ss-filter-btn" style="display:none" title="Filter map to this date"><svg class="date-range-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 42 28"><g transform="translate(13,15) rotate(-8)"><rect x="-9" y="-11" width="18" height="18" rx="2.5" fill="#1e3a5f" stroke="#3b82f6" stroke-width="1.2"/><rect x="-9" y="-11" width="18" height="6" rx="2.5" fill="#2563eb"/><rect x="-9" y="-6" width="18" height="1" fill="#2563eb"/><text x="0" y="5" text-anchor="middle" font-size="9" font-family="system-ui,sans-serif" font-weight="bold" fill="#e2e8f0">1</text></g><g transform="translate(27,14) rotate(12)"><rect x="-9" y="-11" width="18" height="18" rx="2.5" fill="#1e293b" stroke="#64748b" stroke-width="1.2"/><rect x="-9" y="-11" width="18" height="6" rx="2.5" fill="#475569"/><rect x="-9" y="-6" width="18" height="1" fill="#475569"/><text x="0" y="5" text-anchor="middle" font-size="8" font-family="system-ui,sans-serif" font-weight="bold" fill="#e2e8f0">30</text></g></svg></button>
-        <button id="ss-flag-btn" style="display:none" title="Flag: has people, not tagged">🚩</button>
-        <button id="ss-share-btn" title="Share">📤</button>
-        <button id="ss-delete-btn" title="Delete">🗑</button>
-        <button id="ss-ignore-btn" style="display:none" title="Ignore">🚫</button>
+        <button id="ss-geotag-btn" style="display:none" title="Set location" aria-label="Set location">📍</button>
+        <button id="ss-fixdate-btn" style="display:none" title="Fix date" aria-label="Fix date">📅</button>
+        <button id="ss-fixtime-btn" style="display:none" title="Fix time" aria-label="Fix time">🕐</button>
+        <button id="ss-edit-btn" style="display:none" title="Edit photo" aria-label="Edit photo">✏️</button>
+        <button id="ss-exif-btn" title="EXIF" aria-label="EXIF">ℹ</button>
+        <button id="ss-filter-btn" style="display:none" title="Filter map to this date" aria-label="Filter map to this date"><svg class="date-range-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 42 28"><g transform="translate(13,15) rotate(-8)"><rect x="-9" y="-11" width="18" height="18" rx="2.5" fill="#1e3a5f" stroke="#3b82f6" stroke-width="1.2"/><rect x="-9" y="-11" width="18" height="6" rx="2.5" fill="#2563eb"/><rect x="-9" y="-6" width="18" height="1" fill="#2563eb"/><text x="0" y="5" text-anchor="middle" font-size="9" font-family="system-ui,sans-serif" font-weight="bold" fill="#e2e8f0">1</text></g><g transform="translate(27,14) rotate(12)"><rect x="-9" y="-11" width="18" height="18" rx="2.5" fill="#1e293b" stroke="#64748b" stroke-width="1.2"/><rect x="-9" y="-11" width="18" height="6" rx="2.5" fill="#475569"/><rect x="-9" y="-6" width="18" height="1" fill="#475569"/><text x="0" y="5" text-anchor="middle" font-size="8" font-family="system-ui,sans-serif" font-weight="bold" fill="#e2e8f0">30</text></g></svg></button>
+        <button id="ss-flag-btn" style="display:none" title="Flag: has people, not tagged" aria-label="Flag: has people, not tagged">🚩</button>
+        <button id="ss-share-btn" title="Share" aria-label="Share">📤</button>
+        <button id="ss-delete-btn" title="Delete" aria-label="Delete">🗑</button>
+        <button id="ss-ignore-btn" style="display:none" title="Ignore" aria-label="Ignore">🚫</button>
       </div>
     </div>
   </div>
@@ -138,10 +138,10 @@
       <canvas id="photoedit-canvas"></canvas>
     </div>
     <div id="photoedit-tools">
-      <button id="photoedit-rotl" title="Rotate left">↺</button>
-      <button id="photoedit-rotr" title="Rotate right">↻</button>
-      <button id="photoedit-flip" title="Flip horizontal">⇄</button>
-      <button id="photoedit-enhance" title="Auto enhance">✨</button>
+      <button id="photoedit-rotl" title="Rotate left" aria-label="Rotate left">↺</button>
+      <button id="photoedit-rotr" title="Rotate right" aria-label="Rotate right">↻</button>
+      <button id="photoedit-flip" title="Flip horizontal" aria-label="Flip horizontal">⇄</button>
+      <button id="photoedit-enhance" title="Auto enhance" aria-label="Auto enhance">✨</button>
     </div>
   </div>
 
@@ -152,17 +152,17 @@
     </div>
   </div>
   <div id="video-player">
-    <button id="vp-close">✕</button>
+    <button id="vp-close" aria-label="Close">✕</button>
     <span id="vp-loading">Loading…</span>
     <video id="vp-video" controls playsinline></video>
   </div>
   <div id="scan-status" class="hidden"></div>
-  <button id="stop-scan-btn" style="display:none" title="Stop scan">■</button>
+  <button id="stop-scan-btn" style="display:none" title="Stop scan" aria-label="Stop scan">■</button>
   <div id="progress-bar"><div id="progress-fill"></div></div>
 
   <div id="folder-picker" style="display:none">
     <div id="fp-header">
-      <button id="fp-back">←</button>
+      <button id="fp-back" aria-label="Back">←</button>
       <span id="fp-breadcrumb"></span>
       <span id="fp-count"></span>
       <button id="fp-close">Done</button>
@@ -173,7 +173,7 @@
   <div id="exif-panel">
     <div id="exif-header">
       <span id="exif-title">EXIF</span>
-      <button id="exif-close">✕</button>
+      <button id="exif-close" aria-label="Close">✕</button>
     </div>
     <div id="exif-list"></div>
   </div>
@@ -183,7 +183,7 @@
       <span>Debug log</span>
       <button id="log-save">Save</button>
       <button id="log-clear">Clear</button>
-      <button id="log-close">✕</button>
+      <button id="log-close" aria-label="Close">✕</button>
     </div>
     <div id="log-list"></div>
   </div>
@@ -191,7 +191,7 @@
     <span id="pin-drop-hint"></span>
     <div id="pin-drop-search-row">
       <input id="pin-drop-search" type="text" placeholder="Search city, place…" autocomplete="off">
-      <button id="pin-drop-search-btn">🔍</button>
+      <button id="pin-drop-search-btn" aria-label="Search">🔍</button>
     </div>
     <div id="pin-drop-results"></div>
     <label id="pin-drop-skip-existing-label" style="display:none">
@@ -225,27 +225,27 @@
     </div>
     <span id="fix-date-shift-preview" style="display:none"></span>
     <div id="fix-date-shift-row" class="fix-shift-row">
-      <button id="fix-date-shift-prev" class="fix-shift-btn" title="Shift back">‹</button>
+      <button id="fix-date-shift-prev" class="fix-shift-btn" title="Shift back" aria-label="Shift back">‹</button>
       <input type="number" id="fix-date-shift-days" class="fix-shift-input" min="0" value="1" inputmode="numeric" />
       <span class="fix-shift-label">days</span>
-      <button id="fix-date-shift-next" class="fix-shift-btn" title="Shift forward">›</button>
+      <button id="fix-date-shift-next" class="fix-shift-btn" title="Shift forward" aria-label="Shift forward">›</button>
     </div>
     <div id="fix-time-shift-row" class="fix-shift-row">
-      <button id="fix-time-shift-hr-prev" class="fix-shift-btn" title="Shift back">‹</button>
+      <button id="fix-time-shift-hr-prev" class="fix-shift-btn" title="Shift back" aria-label="Shift back">‹</button>
       <input type="number" id="fix-time-shift-hours" class="fix-shift-input" min="0" value="1" inputmode="numeric" />
       <span class="fix-shift-label">h</span>
-      <button id="fix-time-shift-hr-next" class="fix-shift-btn" title="Shift forward">›</button>
-      <button id="fix-time-shift-min-prev" class="fix-shift-btn" title="Shift back">‹</button>
+      <button id="fix-time-shift-hr-next" class="fix-shift-btn" title="Shift forward" aria-label="Shift forward">›</button>
+      <button id="fix-time-shift-min-prev" class="fix-shift-btn" title="Shift back" aria-label="Shift back">‹</button>
       <input type="number" id="fix-time-shift-minutes" class="fix-shift-input" min="0" value="1" inputmode="numeric" />
       <span class="fix-shift-label">m</span>
-      <button id="fix-time-shift-min-next" class="fix-shift-btn" title="Shift forward">›</button>
+      <button id="fix-time-shift-min-next" class="fix-shift-btn" title="Shift forward" aria-label="Shift forward">›</button>
     </div>
     <div id="fix-date-actions">
       <button id="fix-date-save">💾 Save</button>
       <button id="fix-date-cancel">✕ Cancel</button>
     </div>
   </div>
-  <button id="search-open-btn" style="display:none" type="button" title="Search">🔍</button>
+  <button id="search-open-btn" style="display:none" type="button" title="Search" aria-label="Search">🔍</button>
   <div id="search-backdrop" style="display:none"></div>
   <div id="search-panel" style="display:none">
     <div id="search-panel-scroll">
@@ -261,7 +261,7 @@
           <span id="date-chip-label">📅 Any date</span>
           <span class="filter-chip-chevron">›</span>
         </button>
-        <button id="date-chip-clear" class="filter-chip-clear" type="button" style="display:none" title="Clear date range">✕</button>
+        <button id="date-chip-clear" class="filter-chip-clear" type="button" style="display:none" title="Clear date range" aria-label="Clear date range">✕</button>
       </div>
       <div id="date-expand" class="filter-expand" style="display:none">
         <div id="date-range-row">
@@ -276,7 +276,7 @@
           <span id="description-chip-label">💬 Any description</span>
           <span class="filter-chip-chevron">›</span>
         </button>
-        <button id="description-chip-clear" class="filter-chip-clear" type="button" style="display:none" title="Clear description">✕</button>
+        <button id="description-chip-clear" class="filter-chip-clear" type="button" style="display:none" title="Clear description" aria-label="Clear description">✕</button>
       </div>
       <div id="description-expand" class="filter-expand" style="display:none">
         <div id="description-input-row">
@@ -289,7 +289,7 @@
           <span id="location-chip-label">📍 Anywhere</span>
           <span class="filter-chip-chevron">›</span>
         </button>
-        <button id="location-chip-clear" class="filter-chip-clear" type="button" style="display:none" title="Clear location">✕</button>
+        <button id="location-chip-clear" class="filter-chip-clear" type="button" style="display:none" title="Clear location" aria-label="Clear location">✕</button>
       </div>
       <div id="location-expand" class="filter-expand" style="display:none">
         <div id="location-seg" class="seg-control">
@@ -307,13 +307,13 @@
           <span id="people-chip-label">👤 Anyone</span>
           <span class="filter-chip-chevron">›</span>
         </button>
-        <button id="people-chip-clear" class="filter-chip-clear" type="button" style="display:none" title="Clear people">✕</button>
+        <button id="people-chip-clear" class="filter-chip-clear" type="button" style="display:none" title="Clear people" aria-label="Clear people">✕</button>
       </div>
       <div id="people-expand" class="filter-expand" style="display:none">
         <div id="people-search-row">
           <span id="people-search-icon">🔍</span>
           <input id="people-search-input" type="text" placeholder="Search people…" autocomplete="off" />
-          <button id="people-search-clear" type="button" style="display:none">✕</button>
+          <button id="people-search-clear" aria-label="Clear" type="button" style="display:none">✕</button>
         </div>
         <div id="people-rows"></div>
       </div>

@@ -8,6 +8,7 @@ import { fetchThumbSrc } from './pcloud.js';
 import { deleteRecord, deleteOrphan } from './db.js';
 import { isVideo } from './mp4.js';
 import { log } from './log.js';
+import { showStatus } from './status.js';
 import { openSlideshow, setGeotagHandler, setFixDateHandler, setFixTimeHandler, setIgnoreHandler } from './slideshow.js';
 import { openGrid, setBulkIgnoreHandler } from './grid.js';
 import { openPinBar, closePinBar } from './pinbar.js';
@@ -152,6 +153,10 @@ export function initMap() {
     maxNativeZoom: 19,
     maxZoom: 21,
   }).addTo(map);
+  // Required by OpenStreetMap's tile licence.
+  L.control.attribution({ prefix: false, position: 'topleft' })
+    .addAttribution('© <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a> contributors')
+    .addTo(map);
   L.control.scale({ imperial: false, position: 'topright' }).addTo(map);
 
   cluster = L.markerClusterGroup({
@@ -345,6 +350,7 @@ export function addMarker({ fileid, name, lat, lng, ts, rotation }) {
   if (addedIds.has(fileid)) return;
   addedIds.add(fileid);
   const marker = _buildMarker(fileid, name, lat, lng, ts, rotation);
+  if (!_isVisible({ ts: ts ?? null, name })) return; // hidden by the current filter
   cluster.addLayer(marker);
   if (heatmapActive && heatLayer) {
     heatLayer.addLatLng([lat, lng]);
@@ -414,6 +420,7 @@ export function clearMarkers() {
   markerData.clear();
   heatPoints = [];
   if (heatLayer) { map.removeLayer(heatLayer); heatLayer = null; }
+  if (heatmapActive) map.addLayer(cluster); // toggleHeatmap took it off the map
   heatmapActive = false;
   _dateFilter = { fromTs: -Infinity, toTs: Infinity };
   _mediaType  = 'all';
@@ -452,42 +459,49 @@ export function getViewportBounds() {
 // as tapping an individual pin, but scoped to whatever's currently in the
 // viewport rather than anchored to one marker — for when relevant pins are
 // merged into a cluster bubble at the current zoom and there's nothing
-// individually tappable to start from. No-ops (logged) if nothing
-// geotagged is currently in view; a live enabled/disabled button state
+// individually tappable to start from. Says so if nothing geotagged is
+// currently in view; a live enabled/disabled button state
 // tied to every pan/zoom isn't worth the added complexity for this.
 export function browsePinsInView() {
   const bounds = getViewportBounds();
   if (!bounds) return;
-  const visible = markerIndex
+  const collect = () => markerIndex
     .filter(_isVisible)
     .filter(({ marker: m }) => bounds.contains(m.getLatLng()))
     .map(({ marker: m }) => markerData.get(m))
     .sort((a, b) => (a.ts ?? Infinity) - (b.ts ?? Infinity));
-  if (!visible.length) { log('Pin browse', 'nothing geotagged currently in view'); return; }
+  const visible = collect();
+  if (!visible.length) { showStatus('No photos in this part of the map.'); return; }
   setGeotagHandler(markerGeotagHandler);
   setFixDateHandler(markerFixDateHandler);
   setFixTimeHandler(markerFixTimeHandler);
-  openPinBar(visible, 0);
+  openPinBar(visible, 0, collect);
 }
 
 // Entry point for pinbar.js's swipe-up gesture: same grid the map's own
 // cluster long-press already opens (see openClusterGrid inside initMap),
 // just populated from the pin-bar's already-loaded photo list instead of
-// a cluster layer's current children.
-export function openGridFromPhotos(photos) {
-  if (!photos.length) return;
+// a cluster layer's current children. `refresh` re-reads that list from the
+// map, so reopening after a bulk edit doesn't show replaced fileids.
+export function openGridFromPhotos(photos, refresh) {
+  if (!photos.length) return false;
   setGeotagHandler(markerGeotagHandler);
   setFixDateHandler(markerFixDateHandler);
   setFixTimeHandler(markerFixTimeHandler);
   setIgnoreHandler(markerIgnoreHandler);
   setBulkIgnoreHandler(markerBulkIgnoreHandler);
   openGrid((offset, limit) => Promise.resolve(photos.slice(offset, offset + limit)), photos.length,
-    { sameDayFetch: sameDayFromList(photos), reopen: () => openGridFromPhotos(photos) });
+    { sameDayFetch: sameDayFromList(photos), reopen: () => openGridFromPhotos(refresh(), refresh) });
+  return true;
 }
 
 // Returns { min, max } timestamps across all dated markers, or null if none.
 export function getDateRange() {
-  const dated = markerIndex.map(m => m.ts).filter(t => t != null);
-  if (dated.length === 0) return null;
-  return { min: Math.min(...dated), max: Math.max(...dated) };
+  let min = Infinity, max = -Infinity;
+  for (const { ts } of markerIndex) {
+    if (ts == null) continue;
+    if (ts < min) min = ts;
+    if (ts > max) max = ts;
+  }
+  return min <= max ? { min, max } : null;
 }

@@ -1,6 +1,41 @@
-// Parse GPS and creation date from an MP4/QuickTime file's moov box.
-// Only works if moov is in the fetched buffer (fast-start / web-optimised files).
-// Falls back to filename date parsing for other layouts.
+const TOP_LEVEL_BOXES = new Set(['ftyp', 'moov', 'mdat', 'free', 'skip', 'wide', 'uuid', 'meta', 'moof', 'sidx', 'styp']);
+const HOP_BYTES      = 4096;
+const MAX_MOOV_BYTES = 4 * 1024 * 1024;
+
+// Returns the bytes extractMP4Meta needs. Phones usually write moov after the
+// video data, so when it isn't in the head this follows the top-level box
+// sizes to it, costing one small request per box. Falls back to the head.
+// fetchRange(from, to) takes inclusive byte offsets.
+export async function fetchMoov(head, fetchRange) {
+  let buf = head, base = 0, pos = 0;
+  try {
+    for (let hop = 0; hop < 12; hop++) {
+      if (pos - base + 16 > buf.byteLength) {
+        if (pos === base && hop > 0) return head;
+        buf  = await fetchRange(pos, pos + HOP_BYTES - 1);
+        base = pos;
+        if (buf.byteLength < 16) return head;
+      }
+      const off  = pos - base;
+      const view = new DataView(buf);
+      const type = String.fromCharCode(...new Uint8Array(buf, off + 4, 4));
+      if (!TOP_LEVEL_BOXES.has(type)) return head;
+      let size = view.getUint32(off, false);
+      if (size === 1) size = Number(view.getBigUint64(off + 8, false)); // 64-bit size
+      if (type === 'moov') {
+        const len = size === 0 ? MAX_MOOV_BYTES : Math.min(size, MAX_MOOV_BYTES);
+        if (off + len <= buf.byteLength) return buf.slice(off, off + len);
+        return await fetchRange(pos, pos + len - 1);
+      }
+      if (size < 8) return head; // 0 = runs to end of file, so no moov follows
+      pos += size;
+    }
+  } catch { /* e.g. range past the end of the file */ }
+  return head;
+}
+
+// Parse GPS and creation date from an MP4/QuickTime file's moov box, which
+// must be in `buffer` — see fetchMoov.
 export function extractMP4Meta(buffer) {
   const view = new DataView(buffer);
   const end  = buffer.byteLength;
@@ -68,7 +103,9 @@ export function extractMP4Meta(buffer) {
     const ct  = ver === 1
       ? Number(view.getBigUint64(mvhd.ps + 4, false))
       : u32(mvhd.ps + 4);
-    if (ct > 0) result.ts = (ct - 2082844800) * 1000;
+    // An unset camera clock gives a date around 1904; no video predates 1970.
+    const ts = (ct - 2082844800) * 1000;
+    if (ts > 0) result.ts = ts;
   }
 
   // udta/©xyz: ISO 6709 GPS string e.g. "+48.8566+002.3522/"

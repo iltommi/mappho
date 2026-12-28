@@ -1,7 +1,7 @@
 import { downloadFullFile, overwriteFile, getFileStat } from './pcloud.js';
 import { injectExif } from './exif.js';
 import { syncMapphoOnEdit, ensureOrganizeIndex } from './organize.js';
-import { deleteRecord, deleteOrphan, getCached } from './db.js';
+import { deleteRecord, deleteOrphan, getCached, putCached, putOrphan } from './db.js';
 import { removeMarker } from './map.js';
 import { isVideo } from './mp4.js';
 import { viewOpened, viewClosed } from './nav.js';
@@ -78,14 +78,23 @@ function _redraw() {
 
 // ── Controls ──────────────────────────────────────────────────────────────────
 
-rotLBtn.addEventListener('click', () => { _rotation = (_rotation - 90 + 360) % 360; _redraw(); });
-rotRBtn.addEventListener('click', () => { _rotation = (_rotation + 90) % 360; _redraw(); });
-flipBtn.addEventListener('click', () => { _flipH = !_flipH; _redraw(); });
-enhanceBtn.addEventListener('click', () => {
+// Every save re-compresses the JPEG, so don't offer one when nothing changed.
+function _update() {
+  saveBtn.disabled = !(_rotation || _flipH || _enhanced);
+  _redraw();
+}
+const _onTool = fn => () => {
+  if (cancelBtn.disabled) return; // save in progress
+  fn();
+  _update();
+};
+rotLBtn.addEventListener('click', _onTool(() => { _rotation = (_rotation - 90 + 360) % 360; }));
+rotRBtn.addEventListener('click', _onTool(() => { _rotation = (_rotation + 90) % 360; }));
+flipBtn.addEventListener('click', _onTool(() => { _flipH = !_flipH; }));
+enhanceBtn.addEventListener('click', _onTool(() => {
   _enhanced = !_enhanced;
   enhanceBtn.classList.toggle('active', _enhanced);
-  _redraw();
-});
+}));
 
 cancelBtn.addEventListener('click', _close);
 
@@ -118,9 +127,9 @@ async function withStaleCheck(fileid, fn) {
 }
 
 // Downloads, applies rotate/flip/enhance, and re-uploads one photo. Mirrors
-// applyGeotagToPhoto/applyFixDateToPhoto's scope exactly (pCloud + organize
-// work only) — the caller (main.js's setEditHandler) does local cache/marker
-// bookkeeping, same division of labor as those two.
+// applyGeotagToPhoto/applyFixDateToPhoto: pCloud, organize and local cache.
+// The cache has to be updated here rather than by the editor's callback, which
+// doesn't exist when an interrupted edit is resumed after a restart.
 async function applyPhotoEditToPhoto(photo, { rotation, flipH, enhanced }) {
   const { fileid, ts, lat, lng, name } = photo;
 
@@ -163,13 +172,23 @@ async function applyPhotoEditToPhoto(photo, { rotation, flipH, enhanced }) {
   // it rather than consuming it.
   outBuf = injectExif(outBuf, { ts, lat, lng, resetOrientation: true, preserveFrom: buf });
 
-  const { hash: oldHash } = await getFileStat(fileid).catch(() => ({}));
+  const { hash: oldHash } = await withStaleCheck(fileid, () => getFileStat(fileid));
   setStep('upload');
   const newFileid = await withUploadProgress(onProgress => overwriteFile(fileid, outBuf, { onProgress }));
   const { hash: newHash } = await getFileStat(newFileid).catch(() => ({}));
   const syncedName = await syncMapphoOnEdit({ oldHash, newFileid, newHash, ts });
 
-  return { oldFileid: fileid, newFileid, newName: syncedName ?? name, newHash: newHash ?? null, ts, lat, lng };
+  const newName = syncedName ?? name;
+
+  const cached = await getCached(fileid);
+  await deleteRecord(fileid);
+  await deleteOrphan(fileid);
+  const hash = newHash ?? cached?.hash ?? null;
+  if (cached) await putCached({ ...cached, fileid: newFileid, name: newName, hash });
+  if (!cached || cached.lat == null) await putOrphan({ fileid: newFileid, name: newName, ts: cached?.ts ?? ts, hash });
+
+  // lat/lng/ts from the cache: the queue uses them to move the map marker.
+  return { oldFileid: fileid, newFileid, newName, newHash: newHash ?? null, ts: cached?.ts ?? ts, lat: cached?.lat ?? null, lng: cached?.lng ?? null };
 }
 
 // A photo edit save always queues as a single-item batch — there's no bulk
@@ -213,8 +232,7 @@ saveBtn.addEventListener('click', () => {
 
   photoEditQueue.enqueue([photo], params, ({ success, results }) => {
     if (success && results[0]) {
-      const { newFileid, newName, newHash } = results[0].result;
-      _onSaved?.({ newFileid, newName, newHash, thumbSrc });
+      _onSaved?.({ newFileid: results[0].result.newFileid, newThumb: thumbSrc });
       _close();
     } else {
       log('photoedit save error', `failed to save ${photo.name}`);
@@ -247,6 +265,7 @@ export function openPhotoEdit(photo, thumbSrc, onSaved) {
   _thumbImg.onload = _redraw;
   _thumbImg.src = thumbSrc;
   overlay.style.display = 'flex';
+  saveBtn.disabled = true;
   // Back acts like Cancel, but not while a save is in flight.
   viewOpened('photoedit', { close: () => { if (!cancelBtn.disabled) _close(); } });
 }

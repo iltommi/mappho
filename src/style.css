@@ -351,7 +351,9 @@ html, body {
   position: fixed;
   bottom: 80px;
   right: 0;
-  z-index: 3000;
+  /* Above every view (exif 5500): it opens from the status bar, which is
+     visible over all of them. */
+  z-index: 5550;
   width: min(420px, 100vw);
   background: #0d1b2a;
   border-top-left-radius: 8px;
@@ -561,6 +563,8 @@ html, body {
 }
 #filter-panel.open { display: flex; }
 body.filter-open #map { top: 48px; }
+
+#map .leaflet-control-attribution { font-size: 10px; background: rgba(255,255,255,.7); }
 
 #filter-span-select {
   flex: 0 0 auto;
@@ -1824,7 +1828,9 @@ body.filter-open #map { top: 48px; }
   background: #1e293b;
   border-radius: 14px;
   width: min(320px, 90vw);
-  overflow: hidden;
+  /* Taller than a landscape screen, so it has to scroll. */
+  max-height: calc(100vh - 48px);
+  overflow: hidden auto;
   box-shadow: 0 8px 32px rgba(0,0,0,.6);
   padding-top: 8px;
 }

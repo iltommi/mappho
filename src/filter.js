@@ -1,5 +1,5 @@
 import { filterMarkers, getDateRange } from './map.js';
-import { getOrphanDateRange, countOrphansInRange, countGeotaggedInRange } from './db.js';
+import { MIN_DATED_TS, getOrphanDateRange, countOrphansInRange, countGeotaggedInRange } from './db.js';
 import { viewOpened, viewClosed } from './nav.js';
 
 const panel        = document.getElementById('filter-panel');
@@ -118,8 +118,8 @@ async function init() {
   const noDatesEl   = panel.querySelector('.filter-no-dates');
   const gpsRange    = getDateRange();
   const orphanRange = await getOrphanDateRange();
-  const mins = [gpsRange?.min, orphanRange?.min].filter(Boolean);
-  const maxs = [gpsRange?.max, orphanRange?.max].filter(Boolean);
+  const mins = [gpsRange?.min, orphanRange?.min].filter(v => v != null);
+  const maxs = [gpsRange?.max, orphanRange?.max].filter(v => v != null);
   const range = mins.length ? { min: Math.min(...mins), max: Math.max(...maxs) } : null;
   if (!range) {
     noDatesEl.textContent = 'No photo dates in cache — rescan to pick up dates.';
@@ -138,7 +138,7 @@ async function init() {
   noDatesEl.style.display = 'none';
   spanSelect.style.display = '';
   const saneMax = Date.now() + 2 * 365 * 24 * 3600 * 1000;
-  minTs = Math.max(range.min, 0);
+  minTs = Math.max(range.min, MIN_DATED_TS);
   maxTs = Math.min(range.max, saneMax);
 
   span     = _savedSpan;
