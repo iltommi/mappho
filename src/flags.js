@@ -132,8 +132,7 @@ async function doUpload() {
   const entries = [..._entries.entries()].map(([hash, e]) => ({ hash, ...e }));
   const json = JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), entries });
   const folderId = stat?.parentfolderid ?? (await getMapphoRoot());
-  const prevFileid = stat?.fileid ?? (Number(localStorage.getItem(FILEID_KEY)) || null);
-  const newFileid = await uploadJsonToFolder(folderId, FILENAME, json, prevFileid);
+  const newFileid = await uploadJsonToFolder(folderId, FILENAME, json);
   if (newFileid) {
     localStorage.setItem(FILEID_KEY, String(newFileid));
     const { hash } = await getFileStat(newFileid).catch(() => ({}));

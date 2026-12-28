@@ -1,6 +1,6 @@
 import { downloadFullFile, overwriteFile, getFileStat } from './pcloud.js';
 import { injectExif } from './exif.js';
-import { syncMapphoOnEdit } from './organize.js';
+import { syncMapphoOnEdit, ensureOrganizeIndex } from './organize.js';
 import { deleteRecord, deleteOrphan, getCached } from './db.js';
 import { removeMarker } from './map.js';
 import { isVideo } from './mp4.js';
@@ -123,6 +123,8 @@ async function withStaleCheck(fileid, fn) {
 // bookkeeping, same division of labor as those two.
 async function applyPhotoEditToPhoto(photo, { rotation, flipH, enhanced }) {
   const { fileid, ts, lat, lng, name } = photo;
+
+  await ensureOrganizeIndex(); // before any remote write — see its comment
 
   setStep('download');
   const buf = await withStaleCheck(fileid, () => downloadFullFile(fileid));

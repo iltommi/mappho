@@ -3,7 +3,7 @@ import { getFileStat, downloadFullFile, overwriteFile, copyFile, uploadFile, del
 import { heicToJpeg, injectExif, fetchHeicExifForPreserve } from './exif.js';
 import { isVideo } from './mp4.js';
 import { removeMarker, addMarker } from './map.js';
-import { getMapphoRoot, getMapphoMonthFolder, syncMapphoOnEdit } from './organize.js';
+import { getMapphoRoot, getMapphoMonthFolder, syncMapphoOnEdit, ensureOrganizeIndex } from './organize.js';
 import { updateCurrentSlideshowItem } from './slideshow.js';
 import { getCached, putCached, putOrphan, deleteRecord, deleteOrphan, UNDATED_TS } from './db.js';
 import { createStepProgress, createEditQueue } from './editqueue.js';
@@ -214,6 +214,8 @@ async function applyFixDateToPhoto(photo, ts) {
   const isMP4  = isVideo(name);
   log('Fix date', `start ${name} (${fileid})`);
 
+  await ensureOrganizeIndex(); // before any remote write — see its comment
+
   let newFileid = fileid;
   let newName   = name;
   let newHash   = null;
@@ -242,11 +244,12 @@ async function applyFixDateToPhoto(photo, ts) {
     const { parentfolderid } = await getFileStat(fileid);
     setStep('upload');
     log('Fix date', `upload JPEG ${newName}`);
-    newFileid = await withUploadProgress(onProgress => uploadFile(parentfolderid, newName, jpegWithExif, { onProgress }));
+    newFileid = await withUploadProgress(onProgress => uploadFile(parentfolderid, newName, jpegWithExif, { onProgress, renameIfExists: true }));
+    log('Fix date', 'stat new file');
+    // The upload is renamed if a different x.jpg already sat next to x.heic.
+    ({ hash: newHash, name: newName = newName } = await getFileStat(newFileid).catch(() => ({})));
     log('Fix date', `delete original HEIC ${fileid}`);
     await deleteFile(fileid);
-    log('Fix date', 'stat new file');
-    ({ hash: newHash } = await getFileStat(newFileid).catch(() => ({})));
     log('Fix date', 'sync organize');
     syncedName = await syncMapphoOnEdit({ oldHash, newFileid, newHash, ts, newName });
   } else {

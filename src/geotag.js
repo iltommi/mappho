@@ -2,7 +2,7 @@ import { parseDateFromFilename, injectGPS, heicToJpeg, fetchHeicExifForPreserve,
 import { deleteRecord, deleteOrphan, putCached, getCached, UNDATED_TS, findClosestGeotagged } from './db.js';
 import { downloadFullFile, overwriteFile, uploadFile, deleteFile, getFileStat } from './pcloud.js';
 import { enterPinDropMode, exitPinDropMode, flyToAndPlacePin, addMarker, removeMarker } from './map.js';
-import { syncMapphoOnEdit, ensureInPhotos } from './organize.js';
+import { syncMapphoOnEdit, ensureInPhotos, ensureOrganizeIndex } from './organize.js';
 import { isVideo } from './mp4.js';
 import { setVideoMetaEntry } from './videometa.js';
 import { flushPhotoIndex } from './photoindex.js';
@@ -229,6 +229,8 @@ async function applyGeotagToPhoto(photo, lat, lng) {
     return { oldFileid: fileid, newFileid: fileid, newName: name, ts: realTs, lat, lng };
   }
 
+  await ensureOrganizeIndex(); // before any remote write — see its comment
+
   if (isHeic) {
     setStep('download');
     log('Geotag', `HEIC → JPEG: fetching original EXIF…`);
@@ -244,18 +246,21 @@ async function applyGeotagToPhoto(photo, lat, lng) {
     log('Geotag', `Injecting EXIF (${lat.toFixed(5)}, ${lng.toFixed(5)})…`);
     const jpegWithExif = injectExif(jpegBuf, { lat, lng, ts: realTs, resetOrientation: true, preserveFrom });
 
-    const jpegName = name.replace(/\.heic$/i, '.jpg');
+    let jpegName = name.replace(/\.heic$/i, '.jpg');
     const { parentfolderid, hash: oldHash } = await getFileStat(fileid);
 
     setStep('upload');
     log('Geotag', `Uploading ${jpegName}…`);
-    const newFileid = await withUploadProgress(onProgress => uploadFile(parentfolderid, jpegName, jpegWithExif, { onProgress }));
+    const newFileid = await withUploadProgress(onProgress => uploadFile(parentfolderid, jpegName, jpegWithExif, { onProgress, renameIfExists: true }));
+
+    // The upload is renamed if a different x.jpg already sat next to x.heic.
+    const { hash: newHash, name: uploadedName } = await getFileStat(newFileid).catch(() => ({}));
+    jpegName = uploadedName ?? jpegName;
 
     log('Geotag', `Removing original HEIC…`);
     removeMarker(fileid); // before deleteFile — same race-condition fix as JPEG path
     await deleteFile(fileid);
 
-    const { hash: newHash } = await getFileStat(newFileid).catch(() => ({}));
     await syncMapphoOnEdit({ oldHash, newFileid, newHash, ts: realTs, newName: jpegName });
     const orgName = await ensureInPhotos({ fileid: newFileid, name: jpegName, ts: realTs, hash: newHash ?? null });
     await deleteRecord(fileid);

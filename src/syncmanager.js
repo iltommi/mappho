@@ -10,13 +10,20 @@ export function scheduleUpload(key, fn) {
 }
 
 // Runs all pending uploads. Keeps failed ones in the queue so they are retried
-// on the next tick.
-export async function flushAll() {
-  if (!_queue.size) return;
+// on the next tick. Runs are serialised: two overlapping ones would upload the
+// same file (and its temp name) concurrently.
+let _flushing = Promise.resolve();
+export function flushAll() {
+  _flushing = _flushing.then(flushQueue);
+  return _flushing;
+}
+
+async function flushQueue() {
   for (const [key, fn] of [..._queue.entries()]) {
     try {
       await fn();
-      _queue.delete(key);
+      // A newer upload may have been scheduled while this one was running.
+      if (_queue.get(key) === fn) _queue.delete(key);
     } catch (e) {
       log('Sync', `${key} upload failed, will retry: ${e.message}`);
     }

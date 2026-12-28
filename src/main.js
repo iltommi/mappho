@@ -26,7 +26,7 @@ import { setIgnoredEntry, removeIgnoredEntry, applyIgnored } from './ignoremeta.
 import { refreshFaces, getPeopleStats, getEntriesForPeople } from './faces.js';
 import { refreshLocations } from './locations.js';
 import { refreshFlags } from './flags.js';
-import { flushPhotoIndex, loadPhotoIndex } from './photoindex.js';
+import { flushPhotoIndex, loadPhotoIndex, isCacheIncomplete, setCacheIncomplete } from './photoindex.js';
 import { startSyncTimer, flushAll } from './syncmanager.js';
 import { askResume, waitForVisible } from './confirm.js';
 import { getCached, putCached, bulkPutCached, getAllCached, clearAll, clearNonIgnored, putOrphan, bulkPutOrphans, countOrphans, countCached, countIgnored, getIgnoredPage, getAllIgnored, unignorePhoto, clearOrphans, getOrphansPage, getOrphansInRange, countOrphansInRange, countLocatedUndated, getLocatedUndatedPage, countAllNonIgnored, getAllNonIgnoredPage, getPositionAndDatePage, countGeotaggedInRange, ignorePhoto, deleteRecord, deleteOrphan, clearTextModelFiles, UNDATED_TS } from './db.js';
@@ -351,7 +351,9 @@ function getSelectedFolders() {
   }
   const raw = localStorage.getItem(FOLDERS_KEY);
   const arr = raw ? JSON.parse(raw) : [];
-  return arr.length ? arr : [{ id: 0, name: '/' }];
+  // Empty until the user picks something. Never default to the whole account:
+  // a scan moves and renames every photo it finds.
+  return arr;
 }
 
 function saveSelectedFolders(folders) {
@@ -472,9 +474,7 @@ async function fpRender() {
 async function openFolderPicker() {
   fpSelected = new Map();
   const saved = getSelectedFolders();
-  for (const f of saved) {
-    if (f.id !== 0) fpSelected.set(String(f.id), f);
-  }
+  for (const f of saved) fpSelected.set(String(f.id), f);
   fpStack = [{ id: 0, name: '/' }];
   folderPicker.style.display = 'flex';
   // Back mirrors the ← header button while inside a subfolder — it steps up
@@ -489,6 +489,7 @@ async function openFolderPicker() {
 
   // Validate saved folders in the background — remove any that no longer exist on pCloud.
   for (const [key, f] of [...fpSelected.entries()]) {
+    if (f.id === 0) continue; // the account root always exists
     try {
       if (!(await folderExists(f.id))) {
         fpSelected.delete(key);
@@ -557,6 +558,7 @@ eraseCacheBtn.addEventListener('click', async () => {
   eraseCacheConfirmPending = false;
   eraseCacheBtn.textContent = '🗑 Erase cache';
   closeInfoPopup();
+  setCacheIncomplete(true); // index.json is now the only full copy — don't overwrite it
   // embeddings.js is loaded dynamically (not statically imported here) the
   // same way search itself is — it doesn't pull in the heavy ML bundle on
   // its own (that's textembed.js), but there's no reason to eagerly import
@@ -575,7 +577,7 @@ eraseCacheBtn.addEventListener('click', async () => {
   topbarIgnored        = 0;
   sessionGeotagged = 0;
   log('Cache erased');
-  setStatus('Cache erased — pick a folder to scan.');
+  setStatus('Cache erased — use Rebuild from Photos to reload your library.', 12000);
 });
 
 
@@ -1584,7 +1586,7 @@ async function startScan() {
   const _savedStartupMs = Number(localStorage.getItem(STARTUP_TIMING_KEY) || 0);
   if (_savedStartupMs > 200) _startStartupAnimation(_savedStartupMs);
   let cached = await getAllCached();
-  if (cached.length === 0) {
+  if (cached.length === 0 || isCacheIncomplete()) {
     setStatus('Downloading index from pCloud…', 0);
     const n = await loadPhotoIndex();
     if (n > 0) {
@@ -1674,9 +1676,7 @@ async function checkPendingBulkResume() {
   await checkPendingPhotoEditResume(() => reloadTopbarCounts());
   // Not a resume in the same sense as the three above (nothing was
   // interrupted mid-flight to offer resuming) — just: the app may have just
-  // been launched by an incoming share, and this is the first point after
-  // startScan where organize.js's hash index is guaranteed loaded, which
-  // importNewFile needs.
+  // been launched by an incoming share.
   await checkPendingShare(() => reloadTopbarCounts());
 }
 
@@ -1746,15 +1746,13 @@ async function rebuildScan() {
   let wakeLock = null;
   try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {}
 
-  // Clear EXIF cache and markers — we are rebuilding from Photos/ as source of truth.
-  await Promise.all([clearNonIgnored(), clearOrphans()]);
-  clearMarkers();
-
   const root = await getMapphoRoot();
 
   setStatus('Discovering files in Photos/…', 0);
+  // Listed in full before anything local is touched, so going offline or
+  // stopping here leaves the library exactly as it was.
   const allFiles = [];
-  for await (const file of listImages(root, null)) {
+  for await (const file of listImages(root, null, { strict: true })) {
     if (scanCancelled) break;
     allFiles.push(file);
     setStatus(`Discovering… ${allFiles.length} files found`, 0);
@@ -1762,6 +1760,19 @@ async function rebuildScan() {
   const total = allFiles.length;
   log('Rebuild', `${total} files found in Photos/`);
   setProgress(0);
+  if (scanCancelled || !total) {
+    setStatus(scanCancelled ? 'Rebuild stopped — nothing was changed.' : 'No photos found in Photos/ — nothing was changed.');
+    try { wakeLock?.release(); } catch {}
+    return;
+  }
+
+  // Clear EXIF cache and markers — we are rebuilding from Photos/ as source of
+  // truth. The old records are kept aside for files that don't get re-read.
+  const previous = new Map((await getAllCached()).filter(r => !r.ignored).map(r => [r.fileid, r]));
+  const wasIncomplete = isCacheIncomplete();
+  setCacheIncomplete(true); // cleared below; stays set if the app is killed midway
+  await Promise.all([clearNonIgnored(), clearOrphans()]);
+  clearMarkers();
 
   // Process files for EXIF — already in Photos/, do not re-organise.
   _organizeRoot = null;
@@ -1774,6 +1785,17 @@ async function rebuildScan() {
   } finally {
     _rebuildSeenHashes = null;
   }
+  // Files that failed or weren't reached before Stop keep their old record.
+  const unread = [...failedFiles, ...allFiles.slice(stats.scanned)];
+  const kept   = unread.map(f => previous.get(f.fileid)).filter(Boolean);
+  await bulkPutCached(kept);
+  await bulkPutOrphans(kept.filter(r => r.lat == null));
+  bulkAddMarkers(kept.filter(r => r.lat != null));
+  const stillMissing = failedFiles.filter(f => !previous.has(f.fileid));
+  // If the cache was already incomplete, a file we couldn't read may be one
+  // only index.json knows about; leave the flag for the next launch to merge.
+  setCacheIncomplete(wasIncomplete && kept.length < unread.length);
+
   // stats.cached during rebuild = files skipped by the hash-dedup check (Photos/ content duplicates).
   const dupCount = stats.cached;
 
@@ -1793,22 +1815,23 @@ async function rebuildScan() {
   applyVideoMeta().catch(e => log('VideoMeta apply error', e.message));
   applyIgnored().catch(e => log('Ignored apply error', e.message));
   const manualNote = sessionGeotagged > 0 ? ` + ${sessionGeotagged} manually tagged` : '';
+  const keptNote = kept.length > 0 ? ` (${kept.length} not re-read, previous data kept)` : '';
   const dupNote = dupCount > 0 ? ` (${dupCount} content-duplicate file${dupCount === 1 ? '' : 's'} in Photos/ skipped)` : '';
   if (scanCancelled) {
-    setStatus(`Rebuild stopped — ${stats.geotagged + sessionGeotagged} geotagged, ${stats.completed} processed${manualNote}${dupNote}.`);
+    setStatus(`Rebuild stopped — ${stats.geotagged + sessionGeotagged} geotagged, ${stats.completed} processed${manualNote}${keptNote}${dupNote}.`);
     setProgress(0);
   } else {
-    setStatus(`Rebuild done — ${stats.geotagged + sessionGeotagged} geotagged, ${total} total${manualNote}${dupNote}.`);
+    setStatus(`Rebuild done — ${stats.geotagged + sessionGeotagged} geotagged, ${total} total${manualNote}${keptNote}${dupNote}.`);
     setProgress(100);
     setTimeout(() => setProgress(0), 1000);
   }
 
-  if (failedFiles.length > 0) {
-    log('Rebuild errors', `${failedFiles.length} files failed`);
-    retryQueue = failedFiles;
+  if (stillMissing.length > 0) {
+    log('Rebuild errors', `${failedFiles.length} files failed, ${stillMissing.length} with no previous data`);
+    retryQueue = stillMissing;
     retryContext = { prevStats: { ...stats }, prevTotal: total };
     updateRetryBtn();
-    showRetryDialog(failedFiles);
+    showRetryDialog(stillMissing);
   }
 
   try { wakeLock?.release(); } catch {}

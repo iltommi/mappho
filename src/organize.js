@@ -1,5 +1,5 @@
-import { listImages, listFolders, createFolderIfNotExists, renameFile, deleteFile, uploadFile, getFileStat, downloadJsonFile, uploadJsonToFolder } from './pcloud.js';
-import { clearMapphoIndex, bulkPutMapphoIndex, putMapphoIndexEntry, getMapphoIndexEntry, deleteMapphoIndexEntry, getAllMapphoIndex, UNDATED_TS } from './db.js';
+import { listImages, listFolders, createFolderIfNotExists, renameFile, deleteFile, uploadFile, getFileStat, listFileNames, uploadJsonToFolder } from './pcloud.js';
+import { clearMapphoIndex, bulkPutMapphoIndex, putMapphoIndexEntry, deleteMapphoIndexEntry, getAllMapphoIndex, UNDATED_TS } from './db.js';
 import { renameFacesEntry, removeFacesEntry } from './faces.js';
 import { renameFlagEntry, removeFlagEntry } from './flags.js';
 import { renameLocationsEntry, removeLocationsEntry } from './locations.js';
@@ -44,12 +44,10 @@ async function withOrganizeLock(fn) {
 
 // ── Hash index ────────────────────────────────────────────────────────────────
 
-const HASH_INDEX_FILENAME   = 'hash-index.json';
-const HASH_INDEX_FILEID_KEY = 'mappho_hash_index_fileid';
+const HASH_INDEX_FILENAME = 'hash-index.json';
 
 const _hashMap    = new Map(); // hash → { fileid, folderid, name }
 const _takenNames = new Set(); // filenames currently in Photos/
-let _hashFileid   = null;
 let _hashDirty    = false;
 let _indexReady   = false;
 
@@ -119,105 +117,90 @@ function extOf(name) {
   return m ? m[0].toLowerCase() : '';
 }
 
-function nextName(ts, ext) {
+const _folderNames = new Map(); // folderid → Set of names actually in it
+
+// Renaming onto an existing name silently replaces that file on pCloud, so
+// names are checked against the destination's real contents too, not just the
+// index: files added outside the app, or sharing a content hash with another,
+// aren't in it. Listed once per folder and session; throws if it can't be.
+async function namesInFolder(folderId) {
+  let names = _folderNames.get(folderId);
+  if (!names) {
+    names = new Set(await listFileNames(folderId));
+    _folderNames.set(folderId, names);
+  }
+  return names;
+}
+
+function nextName(ts, ext, inFolder) {
   const base = fmtBase(ts);
   let n = _nameCounters.get(base) ?? 1;
   let name;
-  do { name = `${base}_${n}${ext}`; n++; } while (_takenNames.has(name));
+  do { name = `${base}_${n}${ext}`; n++; } while (_takenNames.has(name) || inFolder.has(name));
   _nameCounters.set(base, n);
   return name;
 }
 
-function nextNameForUnknown(originalName, ext) {
+function nextNameForUnknown(originalName, ext, inFolder) {
   const base = originalName.replace(/\.[^.]+$/, '') || 'photo';
   let name = `${base}${ext}`;
   let n = 1;
-  while (_takenNames.has(name)) { name = `${base}_${n}${ext}`; n++; }
+  while (_takenNames.has(name) || inFolder.has(name)) { name = `${base}_${n}${ext}`; n++; }
   return name;
 }
 
 // ── Hash index management ─────────────────────────────────────────────────────
 
-// Rebuilds the hash index from a fresh Photos/ listing.
-// Also populates the in-memory _hashMap and _takenNames.
-export async function buildHashIndex(rootFolderId, onProgress) {
-  await clearMapphoIndex();
-  _hashMap.clear();
-  _takenNames.clear();
+async function listPhotosFolder(rootFolderId, onProgress) {
   const entries = [];
-  let count = 0;
-  for await (const item of listImages(rootFolderId)) {
+  // strict: a folder that fails to list must fail the whole index — a partial
+  // one would report names as free that aren't.
+  for await (const item of listImages(rootFolderId, null, { strict: true })) {
     if (!item.hash) continue;
-    const e = { hash: normHash(item.hash), fileid: item.fileid, folderid: item.parentfolderid, name: item.name };
-    entries.push(e);
-    _hashMap.set(e.hash, { fileid: e.fileid, folderid: e.folderid, name: e.name });
-    _takenNames.add(item.name);
-    count++;
-    if (count % 50 === 0) onProgress?.(count);
+    entries.push({ hash: normHash(item.hash), fileid: item.fileid, folderid: item.parentfolderid, name: item.name });
+    if (entries.length % 50 === 0) onProgress?.(entries.length);
   }
-  await bulkPutMapphoIndex(entries);
-  onProgress?.(count);
-  return { count, takenNames: _takenNames };
+  return entries;
 }
 
-// Loads the hash index. Order of preference:
-//   1. IDB (instant, no network) — used on every normal scan after the first
-//   2. pCloud JSON (one-time download after reinstall)
-//   3. Full Photos/ listing (fallback / forceRebuild)
-export async function loadOrganizeIndex(rootFolderId, onProgress, { forceRebuild = false } = {}) {
+// Loads the hash index from IDB (instant, no network) or, when that's empty or
+// forceRebuild is set, from a full Photos/ listing. The previous index stays in
+// place until the new one is completely read. hash-index.json is only a backup
+// for the tools/ scripts and is never read back: older builds could upload a
+// truncated one. Must run inside withOrganizeLock.
+async function loadIndexLocked(rootFolderId = null, onProgress = null, { forceRebuild = false, localOnly = false } = {}) {
+  let entries = forceRebuild ? [] : await getAllMapphoIndex();
+  if (!entries.length) {
+    if (localOnly) return;
+    entries = await listPhotosFolder(rootFolderId ?? await getMapphoRoot(), onProgress);
+    await clearMapphoIndex();
+    await bulkPutMapphoIndex(entries);
+    _hashDirty = true;
+    log('HashIndex', `built ${entries.length} entries from Photos/ listing`);
+  } else {
+    log('HashIndex', `loaded ${entries.length} entries from IDB`);
+  }
   _hashMap.clear();
   _takenNames.clear();
-  _hashDirty  = false;
-  _indexReady = false;
-
-  if (!forceRebuild) {
-    // Fast path: IDB already has the index from a previous scan
-    const idbEntries = await getAllMapphoIndex();
-    if (idbEntries.length > 0) {
-      for (const e of idbEntries) {
-        _hashMap.set(e.hash, { fileid: e.fileid, folderid: e.folderid, name: e.name });
-        _takenNames.add(e.name);
-      }
-      const storedFid = localStorage.getItem(HASH_INDEX_FILEID_KEY);
-      if (storedFid) _hashFileid = Number(storedFid);
-      _indexReady = true;
-      log('HashIndex', `loaded ${_hashMap.size} entries from IDB`);
-      onProgress?.(_hashMap.size);
-      return;
-    }
-
-    // IDB empty (reinstall) — download from pCloud JSON
-    const stored = localStorage.getItem(HASH_INDEX_FILEID_KEY);
-    if (stored) {
-      _hashFileid = Number(stored);
-      try {
-        const data = await downloadJsonFile(_hashFileid);
-        if (Array.isArray(data?.entries)) {
-          const entries = data.entries;
-          for (const e of entries) {
-            _hashMap.set(e.hash, { fileid: e.fileid, folderid: e.folderid, name: e.name });
-            _takenNames.add(e.name);
-          }
-          await clearMapphoIndex();
-          await bulkPutMapphoIndex(entries);
-          _indexReady = true;
-          log('HashIndex', `loaded ${_hashMap.size} entries from pCloud JSON`);
-          onProgress?.(_hashMap.size);
-          return;
-        }
-      } catch (e) {
-        log('HashIndex', `JSON load failed (${e.message}) — rebuilding from Photos/`);
-        _hashFileid = null;
-        localStorage.removeItem(HASH_INDEX_FILEID_KEY);
-      }
-    }
+  for (const e of entries) {
+    _hashMap.set(e.hash, { fileid: e.fileid, folderid: e.folderid, name: e.name });
+    _takenNames.add(e.name);
   }
-
-  // Fallback: full Photos/ listing
-  _hashDirty = true;
-  const { count } = await buildHashIndex(rootFolderId, onProgress);
   _indexReady = true;
-  log('HashIndex', `built ${count} entries from Photos/ listing`);
+  onProgress?.(entries.length);
+}
+
+export function loadOrganizeIndex(rootFolderId, onProgress, opts) {
+  return withOrganizeLock(() => loadIndexLocked(rootFolderId, onProgress, opts));
+}
+
+// Loads the index if this session hasn't yet. Everything that edits, imports
+// or organizes a photo needs it, and most sessions never run a scan. Edits
+// call this before their first remote write, so a failure here leaves the
+// photo untouched.
+export async function ensureOrganizeIndex() {
+  if (_indexReady) return;
+  await withOrganizeLock(async () => { if (!_indexReady) await loadIndexLocked(); });
 }
 
 // Schedules a pCloud upload of the hash index. No-op if nothing changed.
@@ -228,9 +211,7 @@ export function flushOrganizeIndex() {
     const rootFolderId = await getMapphoRoot();
     const entries = [..._hashMap.entries()].map(([hash, v]) => ({ hash, ...v }));
     const json = JSON.stringify({ version: 1, entries });
-    const newFileid = await uploadJsonToFolder(rootFolderId, HASH_INDEX_FILENAME, json, _hashFileid);
-    _hashFileid = newFileid;
-    if (newFileid) localStorage.setItem(HASH_INDEX_FILEID_KEY, String(newFileid));
+    await uploadJsonToFolder(rootFolderId, HASH_INDEX_FILENAME, json);
     _hashDirty = false;
     log('HashIndex', `flushed ${entries.length} entries`);
   });
@@ -241,6 +222,7 @@ export function resetOrganizeState() {
   _yearFolders.clear();
   _monthFolders.clear();
   _nameCounters.clear();
+  _folderNames.clear();
   _unknownFolderId = null;
 }
 
@@ -269,13 +251,15 @@ async function _organizeFileLocked(record, rootFolderId) {
     ? await getMapphoMonthFolder(rootFolderId, record.ts)
     : await getMapphoUnknownFolder(rootFolderId);
 
+  const inFolder = await namesInFolder(folderId);
   const name = hasDate
-    ? nextName(record.ts, extOf(record.name))
-    : nextNameForUnknown(record.name, extOf(record.name));
+    ? nextName(record.ts, extOf(record.name), inFolder)
+    : nextNameForUnknown(record.name, extOf(record.name), inFolder);
 
   await renameFile(record.fileid, { tofolderid: folderId, toname: name });
 
   _takenNames.add(name);
+  inFolder.add(name);
   if (hash) {
     _hashMap.set(hash, { fileid: record.fileid, folderid: folderId, name });
     _hashDirty = true;
@@ -292,16 +276,13 @@ async function _organizeFileLocked(record, rootFolderId) {
 // hash isn't known until after the upload settles — stats the new file and
 // records the hash-index entry itself, all inside the one lock, rather than
 // making the caller reach back into this module's private _hashMap/
-// _hashDirty state for a second step. Requires the hash index to already be
-// loaded (see loadOrganizeIndex) — same guard ensureInPhotos uses —
-// otherwise _takenNames doesn't reflect what's really in Photos/ yet and a
-// fresh upload could collide with an existing file.
+// _hashDirty state for a second step.
 export async function importNewFile({ buf, filename, ts }) {
   return withOrganizeLock(() => _importNewFileLocked({ buf, filename, ts }));
 }
 
 async function _importNewFileLocked({ buf, filename, ts }) {
-  if (!_indexReady) throw new Error('Photo index not loaded yet');
+  if (!_indexReady) await loadIndexLocked();
   const rootFolderId = await getMapphoRoot();
   const hasDate = ts != null && ts > 0;
 
@@ -309,14 +290,16 @@ async function _importNewFileLocked({ buf, filename, ts }) {
     ? await getMapphoMonthFolder(rootFolderId, ts)
     : await getMapphoUnknownFolder(rootFolderId);
 
-  const name = hasDate
-    ? nextName(ts, extOf(filename))
-    : nextNameForUnknown(filename, extOf(filename));
+  const inFolder = await namesInFolder(folderId);
+  const wanted = hasDate
+    ? nextName(ts, extOf(filename), inFolder)
+    : nextNameForUnknown(filename, extOf(filename), inFolder);
 
-  const fileid = await uploadFile(folderId, name, buf);
+  const fileid = await uploadFile(folderId, wanted, buf, { renameIfExists: true });
+  const { hash: rawHash, name = wanted } = await getFileStat(fileid).catch(() => ({}));
   _takenNames.add(name);
+  inFolder.add(name);
 
-  const { hash: rawHash } = await getFileStat(fileid).catch(() => ({}));
   const hash = normHash(rawHash);
   if (hash) {
     _hashMap.set(hash, { fileid, folderid: folderId, name });
@@ -328,13 +311,13 @@ async function _importNewFileLocked({ buf, filename, ts }) {
 
 // If the file isn't already tracked in Photos/, organizes it there now.
 // Used after geotagging orphan photos so they survive a Photos/ rebuild scan.
-// Returns the new organized name, or null if already in Photos or index not ready.
+// Returns the new organized name, or null if already in Photos or on failure.
 export async function ensureInPhotos(record) {
   const h = normHash(record.hash);
-  if (h && _hashMap.has(h)) return null; // already tracked
-  if (!_indexReady) return null;
-  const rootFolderId = await getMapphoRoot();
   try {
+    await ensureOrganizeIndex();
+    if (h && _hashMap.has(h)) return null; // already tracked
+    const rootFolderId = await getMapphoRoot();
     return await organizeFile(record, rootFolderId);
   } catch (e) {
     log('ensureInPhotos', e.message);
@@ -345,6 +328,12 @@ export async function ensureInPhotos(record) {
 // Removes a file's entry from the hash index when the file is deleted.
 // Without this, a re-added identical file would be silently skipped by scan.
 export async function removeOrganizedEntry(fileid) {
+  return withOrganizeLock(() => _removeOrganizedEntryLocked(fileid));
+}
+
+async function _removeOrganizedEntryLocked(fileid) {
+  // IDB only: the file is already gone, so a fresh listing couldn't find it.
+  if (!_indexReady) await loadIndexLocked(null, null, { localOnly: true });
   let foundHash = null;
   let foundName = null;
   for (const [hash, entry] of _hashMap) {
@@ -375,10 +364,12 @@ async function _syncMapphoOnEditLocked({ oldHash, newFileid, newHash, ts, newNam
   oldHash = normHash(oldHash);
   newHash = normHash(newHash);
   if (!oldHash) return;
-  const existing = _hashMap.get(oldHash) ?? await getMapphoIndexEntry(oldHash);
-  if (!existing) return;
 
   try {
+    if (!_indexReady) await loadIndexLocked();
+    const existing = _hashMap.get(oldHash);
+    if (!existing) return;
+
     const rootFolderId = await getMapphoRoot();
     const hasDate      = ts != null && ts > 0 && ts < UNDATED_TS;
     const monthFolderId = hasDate
@@ -426,7 +417,11 @@ async function _syncMapphoOnEditLocked({ oldHash, newFileid, newHash, ts, newNam
       // For MP4: the file is never replaced (newFileid === existing.fileid), so we
       // rename the file in place.  In that case we must not attempt a separate delete.
       const ext = extOf(newName ?? existing.name);
-      const targetName = hasDate ? nextName(ts, ext) : (newName ?? existing.name);
+      const inFolder = await namesInFolder(monthFolderId);
+      const keepName = newName ?? existing.name;
+      const targetName = hasDate ? nextName(ts, ext, inFolder)
+        : inFolder.has(keepName) ? nextNameForUnknown(keepName, ext, inFolder)
+        : keepName;
       const fileToMove = newFileid !== existing.fileid ? newFileid : existing.fileid;
       await renameFile(fileToMove, { tofolderid: monthFolderId, toname: targetName });
       if (newFileid !== existing.fileid) {
@@ -434,6 +429,7 @@ async function _syncMapphoOnEditLocked({ oldHash, newFileid, newHash, ts, newNam
       }
       _takenNames.delete(existing.name);
       _takenNames.add(targetName);
+      inFolder.add(targetName);
       await deleteMapphoIndexEntry(oldHash);
       _hashMap.delete(oldHash);
       if (newHash) {

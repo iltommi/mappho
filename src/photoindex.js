@@ -1,60 +1,59 @@
-import { uploadJsonToFolder, downloadJsonFile, statByPath } from './pcloud.js';
+import { uploadJsonToFolder, downloadJsonFile, statByPath, isNotFoundError } from './pcloud.js';
 import { getMapphoRoot } from './organize.js';
 import { getAllCached, bulkPutCached } from './db.js';
 import { scheduleUpload } from './syncmanager.js';
 import { log } from './log.js';
 
-const FILENAME   = 'index.json';
-const FILEID_KEY = 'mappho_photo_index_fileid';
+const FILENAME       = 'index.json';
+const INCOMPLETE_KEY = 'mappho_cache_incomplete';
 
-let _fileid = null;
-
-function storedFileid() {
-  if (_fileid) return _fileid;
-  const s = localStorage.getItem(FILEID_KEY);
-  if (s) _fileid = Number(s);
-  return _fileid;
+// Set while index.json may hold photos the local cache doesn't (cache erased,
+// a rebuild that hasn't finished, a restore that failed). No backup is
+// uploaded in that state — it would replace the full index with a partial one.
+// Persisted, since the app can be killed mid-rebuild.
+export function isCacheIncomplete() { return localStorage.getItem(INCOMPLETE_KEY) === '1'; }
+export function setCacheIncomplete(on) {
+  if (on) localStorage.setItem(INCOMPLETE_KEY, '1');
+  else localStorage.removeItem(INCOMPLETE_KEY);
 }
 
 // Schedules a pCloud upload of all non-ignored cache entries.
 // The upload runs on the next syncmanager tick or when flushAll() is called.
 export function flushPhotoIndex(rootFolderId = null) {
   scheduleUpload('photoindex', async () => {
-    const folderId = rootFolderId ?? await getMapphoRoot();
+    // Checked when the upload runs, not when it's scheduled: the cache may
+    // have been erased in between.
+    if (isCacheIncomplete()) { log('PhotoIndex', 'local cache is incomplete — keeping the existing backup'); return; }
     const all = await getAllCached();
+    // Again, in case an erase/rebuild started while the cache was being read.
+    if (isCacheIncomplete()) return;
     const entries = all
       .filter(r => !r.ignored)
-      .map(({ fileid, name, lat, lng, ts, hash }) => ({ fileid, name, lat, lng, ts, hash }));
-    const json = JSON.stringify({ version: 1, entries });
-    const newId = await uploadJsonToFolder(folderId, FILENAME, json, storedFileid());
-    _fileid = newId;
-    if (newId) localStorage.setItem(FILEID_KEY, String(newId));
+      .map(({ fileid, name, lat, lng, ts, hash, rotation }) => ({ fileid, name, lat, lng, ts, hash, rotation }));
+    const folderId = rootFolderId ?? await getMapphoRoot();
+    await uploadJsonToFolder(folderId, FILENAME, JSON.stringify({ version: 1, entries }));
     log('PhotoIndex', `saved ${entries.length} entries`);
   });
 }
 
-// Downloads Photos/index.json and bulk-inserts into IDB.
-// Only called when the local cache is empty (fresh install / cache cleared).
-// Returns the number of entries loaded, or 0 if unavailable.
+// Restores photos missing from the local cache out of Photos/index.json;
+// records already in the cache are newer and left alone. Used when the cache is
+// empty or incomplete. Returns the number of entries added.
 export async function loadPhotoIndex() {
-  let fid = storedFileid();
-  if (!fid) {
-    try {
-      const meta = await statByPath('/Photos/index.json');
-      _fileid = meta.fileid;
-      localStorage.setItem(FILEID_KEY, String(_fileid));
-      fid = _fileid;
-    } catch {
-      return 0;
-    }
-  }
   try {
-    const data = await downloadJsonFile(fid);
-    if (!Array.isArray(data?.entries) || !data.entries.length) return 0;
-    await bulkPutCached(data.entries);
-    log('PhotoIndex', `loaded ${data.entries.length} entries`);
-    return data.entries.length;
+    const meta = await statByPath(`/Photos/${FILENAME}`);
+    const data = await downloadJsonFile(meta.fileid);
+    if (!Array.isArray(data?.entries)) throw new Error('malformed index.json');
+    const have    = new Set((await getAllCached()).map(r => r.fileid));
+    const missing = data.entries.filter(e => !have.has(e.fileid));
+    await bulkPutCached(missing);
+    setCacheIncomplete(false);
+    log('PhotoIndex', `restored ${missing.length} of ${data.entries.length} entries`);
+    return missing.length;
   } catch (e) {
+    // No backup exists → nothing to protect. Anything else → don't let a
+    // near-empty cache overwrite a backup we simply failed to read.
+    setCacheIncomplete(!isNotFoundError(e));
     log('PhotoIndex', `load failed: ${e.message}`);
     return 0;
   }

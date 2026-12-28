@@ -42,6 +42,24 @@ async function api(endpoint, params = {}) {
   return data;
 }
 
+// True when pCloud positively reports the file/folder doesn't exist — as
+// opposed to a network failure or timeout, which says nothing either way.
+export function isNotFoundError(e) {
+  return [2002, 2005, 2009, 2055].includes(e?.pcloudResult);
+}
+
+// Retries failures where pCloud never gave an answer (timeout, dropped
+// connection). A pCloud error code is a definite answer, so it isn't retried.
+async function withRetry(fn, attempts = 3) {
+  for (let i = 1; ; i++) {
+    try { return await fn(); }
+    catch (e) {
+      if (e.pcloudResult || i >= attempts) throw e;
+      await new Promise(r => setTimeout(r, 1000 * i));
+    }
+  }
+}
+
 export async function listFolders(folderid = 0) {
   const data = await api('listfolder', { folderid, nofiles: 1 });
   return (data.metadata.contents ?? []).filter(i => i.isfolder);
@@ -59,15 +77,22 @@ export async function folderExists(folderid) {
   }
 }
 
-export async function* listImages(folderid = 0, excludeFolderId = null) {
+// By default a folder that fails to list is logged and skipped. Pass
+// strict:true when the result is treated as the complete library (rebuild,
+// hash index): there a silently missing folder means dropping its photos, so
+// the listing throws instead.
+export async function* listImages(folderid = 0, excludeFolderId = null, { strict = false } = {}) {
   const queue = [folderid];
   while (queue.length > 0) {
     const fid = queue.shift();
     if (excludeFolderId != null && fid === excludeFolderId) continue;
     let data;
     try {
-      data = await api('listfolder', { folderid: fid });
+      data = strict
+        ? await withRetry(() => api('listfolder', { folderid: fid }))
+        : await api('listfolder', { folderid: fid });
     } catch (e) {
+      if (strict) throw e;
       log(`listfolder error (id=${fid})`, e.message);
       continue;
     }
@@ -80,6 +105,12 @@ export async function* listImages(folderid = 0, excludeFolderId = null) {
       }
     }
   }
+}
+
+// Names of every file directly inside a folder (any type).
+export async function listFileNames(folderid) {
+  const data = await api('listfolder', { folderid });
+  return (data.metadata.contents ?? []).filter(i => !i.isfolder).map(i => i.name);
 }
 
 // Returns pCloud metadata for a file at an absolute path, or throws if not found.
@@ -95,9 +126,18 @@ export async function createFolderIfNotExists(folderid, name) {
 }
 
 // Server-side copy — no bandwidth cost regardless of file size. Returns the new fileid.
-// renameifexists=1 prevents pCloud from creating _original backup files on name conflicts.
+// Never overwrites: if the destination already has a file of that name (2004),
+// the copy gets a distinct one instead.
 export async function copyFile(fileid, tofolderid) {
-  const data = await api('copyfile', { fileid, tofolderid, renameifexists: 1 });
+  let data;
+  try {
+    data = await api('copyfile', { fileid, tofolderid, noover: 1 });
+  } catch (e) {
+    if (e.pcloudResult !== 2004) throw e;
+    const { name } = await getFileStat(fileid);
+    const toname = name.replace(/(\.[^.]+)?$/, `_copy${fileid}$1`);
+    data = await api('copyfile', { fileid, tofolderid, toname, noover: 1 });
+  }
   return data.metadata.fileid;
 }
 
@@ -334,14 +374,18 @@ export async function getFileFolderName(fileid) {
 // progress, and geotag/fix-date want to show that while re-uploading an
 // edited photo. `onProgress(bytesSent, totalBytes)` is optional; omit it for
 // a plain upload with no progress tracking.
-export async function uploadFile(folderid, filename, arrayBuffer, { onProgress } = {}) {
+//
+// pCloud's default on a name clash is to overwrite the existing file. Pass
+// renameIfExists for any upload that creates a new file; the final name can
+// then differ from `filename` ("x (2).jpg"), so read it back with getFileStat.
+export async function uploadFile(folderid, filename, arrayBuffer, { onProgress, renameIfExists = false } = {}) {
   // Write to a resolved cache path first — FileTransfer takes a complete
   // file path, not raw bytes, and (per downloadFullFileNative) derives the
   // multipart filename from this path's basename, so it must match `filename`.
   const { uri: path } = await Filesystem.writeFile({
     path: filename, data: bufToBase64(arrayBuffer), directory: Directory.Cache,
   });
-  const url = buildUrl('uploadfile', { folderid, nopartial: 1 }).toString();
+  const url = buildUrl('uploadfile', { folderid, nopartial: 1, ...(renameIfExists ? { renameifexists: 1 } : {}) }).toString();
 
   let listener = null;
   if (onProgress) {
@@ -373,6 +417,8 @@ export async function deleteFile(fileid) {
 }
 
 // Rename and/or move a file server-side. Returns the (unchanged) fileid.
+// CAUTION: pCloud silently replaces a file that already has the target name,
+// so callers must make sure `toname` is free first.
 export async function renameFile(fileid, { toname, tofolderid } = {}) {
   const params = { fileid };
   if (toname != null)     params.toname = toname;
@@ -381,28 +427,55 @@ export async function renameFile(fileid, { toname, tofolderid } = {}) {
   return fileid;
 }
 
+// Renames an uploaded temp file to `name`, replacing the current `name` in the
+// same folder. pCloud documents renamefile as an atomic replace, so the old
+// file is never deleted before the new one has taken its place. If the server
+// turns out to refuse (2004) or to keep both, the old file is removed
+// explicitly — only at that point, with the new content already uploaded —
+// and the rename repeated.
+async function moveIntoPlace(tmpFileid, folderid, name) {
+  const ATTEMPTS = 3;
+  for (let i = 1; ; i++) {
+    try {
+      const { metadata } = await api('renamefile', { fileid: tmpFileid, toname: name });
+      if (metadata?.name == null || metadata.name === name) return;
+      log('pcloud', `rename kept both files (got ${metadata.name}) — removing the old ${name}`);
+    } catch (e) {
+      if (e.pcloudResult && e.pcloudResult !== 2004) throw e;
+      if (!e.pcloudResult) {
+        // No answer: the rename may still have gone through.
+        const done = await getFileStat(tmpFileid).then(m => m.name === name).catch(() => false);
+        if (done) return;
+        if (i >= ATTEMPTS) throw e;
+        await new Promise(r => setTimeout(r, 1000 * i));
+        continue;
+      }
+    }
+    if (i >= ATTEMPTS) throw new Error(`Could not replace ${name}`);
+    const { metadata: folder } = await api('listfolder', { folderid });
+    const old = (folder.contents ?? []).find(f => !f.isfolder && f.name === name && f.fileid !== tmpFileid);
+    if (old) await deleteFile(old.fileid);
+  }
+}
+
+// Replaces a file's content. Returns the NEW fileid.
 export async function overwriteFile(fileid, arrayBuffer, { onProgress } = {}) {
   const { name, parentfolderid } = await getFileStat(fileid);
-  // Upload under a temp name first so the original survives a failed upload,
-  // then delete the original and rename the temp into place. Uploading with
-  // the final name directly would conflict with the existing file, and
-  // deleting first risks losing the photo if the upload never completes.
-  // The temp suffix keeps the file out of listImages' extension filter, and
-  // is deterministic so a retry overwrites a leftover temp instead of piling up.
-  const tmpName = `${name}.mappho-tmp`;
-  const newFileid = await uploadFile(parentfolderid, tmpName, arrayBuffer, { onProgress });
-  await deleteFile(fileid);
-  await renameFile(newFileid, { toname: name });
+  // Upload under a temp name, then swap it in, so the original survives any
+  // failure along the way. The temp suffix keeps the file out of listImages'
+  // extension filter, and is deterministic so a retry overwrites a leftover
+  // temp instead of piling up.
+  const newFileid = await uploadFile(parentfolderid, `${name}.mappho-tmp`, arrayBuffer, { onProgress });
+  await moveIntoPlace(newFileid, parentfolderid, name);
   return newFileid;
 }
 
-export async function uploadJsonToFolder(folderid, filename, jsonStr, existingFileid = null) {
-  if (existingFileid) {
-    try { await api('deletefile', { fileid: existingFileid }); } catch {}
-  }
+// Creates or replaces a JSON file, with the same temp-then-swap as
+// overwriteFile so a failed upload leaves the previous copy intact.
+export async function uploadJsonToFolder(folderid, filename, jsonStr) {
   const boundary = 'Mappho' + crypto.randomUUID().replace(/-/g, '');
   const crlf = '\r\n';
-  const body = `--${boundary}${crlf}Content-Disposition: form-data; name="file"; filename="${filename}"${crlf}Content-Type: application/json${crlf}${crlf}${jsonStr}${crlf}--${boundary}--`;
+  const body = `--${boundary}${crlf}Content-Disposition: form-data; name="file"; filename="${filename}.mappho-tmp"${crlf}Content-Type: application/json${crlf}${crlf}${jsonStr}${crlf}--${boundary}--`;
   const resp = await CapacitorHttp.request({
     method: 'POST',
     url: buildUrl('uploadfile', { folderid, nopartial: 1 }).toString(),
@@ -411,7 +484,10 @@ export async function uploadJsonToFolder(folderid, filename, jsonStr, existingFi
     connectTimeout: CDN_TIMEOUT, readTimeout: CDN_TIMEOUT,
   });
   if (resp.data?.result !== 0) throw new Error(`pCloud upload ${resp.data?.result}: ${resp.data?.error}`);
-  return resp.data.fileids?.[0] ?? null;
+  const newFileid = resp.data.fileids?.[0];
+  if (!newFileid) throw new Error('Upload succeeded but pCloud returned no file ID');
+  await moveIntoPlace(newFileid, folderid, filename);
+  return newFileid;
 }
 
 export async function downloadJsonFile(fileid, timeoutMs = CDN_TIMEOUT) {

@@ -91,11 +91,8 @@ export async function importSharedPhotos(items, onDone) {
 
 // Pulls whatever photo(s) were shared into Mappho — via the OS share sheet,
 // received natively before this ever runs (see MediaExchangePlugin's
-// handleOnNewIntent) — and imports them. Called once at startup, *after*
-// startScan so organize.js's hash index/_takenNames are already loaded
-// (importNewFile needs that same readiness ensureInPhotos already guards
-// on), and again whenever the plugin's 'shareReceived' event fires while
-// already running.
+// handleOnNewIntent) — and imports them. Called once at startup, and again
+// whenever the plugin's 'shareReceived' event fires while already running.
 export async function checkPendingShare(onDone) {
   const result = await MediaExchange.getPendingShare().catch(() => null);
   const items = result?.items;
