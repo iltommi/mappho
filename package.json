@@ -10,9 +10,9 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@capacitor/android": "^8.4.0",
+    "@capacitor/android": "^8.7.2",
     "@capacitor/app": "^8.1.0",
-    "@capacitor/core": "^8.4.0",
+    "@capacitor/core": "^8.7.2",
     "@capacitor/file-transfer": "^2.0.4",
     "@capacitor/filesystem": "^8.1.2",
     "@capacitor/share": "^8.0.1",
@@ -26,7 +26,7 @@
     "piexifjs": "^1.0.6"
   },
   "devDependencies": {
-    "@capacitor/cli": "^8.4.0",
+    "@capacitor/cli": "^8.7.2",
     "jsdom": "^30.0.1",
     "vite": "^5.4.0",
     "vitest": "^3.2.7"
