@@ -60,6 +60,13 @@ async function withRetry(fn, attempts = 3) {
   }
 }
 
+// Identifies the signed-in account. User ids are per datacenter.
+export async function getAccountId() {
+  const { userid } = await api('userinfo');
+  if (userid == null) throw new Error('pCloud did not identify the account');
+  return `${new URL(getApiHost()).host}:${userid}`;
+}
+
 export async function listFolders(folderid = 0) {
   const data = await api('listfolder', { folderid, nofiles: 1 });
   return (data.metadata.contents ?? []).filter(i => i.isfolder);

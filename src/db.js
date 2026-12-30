@@ -127,6 +127,15 @@ export async function clearAll() {
   return (await db()).clear(STORE);
 }
 
+// Everything, when another account signs in.
+export async function clearAllStores() {
+  const d = await db();
+  const names = [...d.objectStoreNames];
+  const tx = d.transaction(names, 'readwrite');
+  for (const name of names) tx.objectStore(name).clear();
+  await tx.done;
+}
+
 export async function clearNonIgnored() {
   const d = await db();
   const tx = d.transaction(STORE, 'readwrite');

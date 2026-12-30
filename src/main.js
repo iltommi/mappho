@@ -27,6 +27,7 @@ import { refreshFaces, getPeopleStats, getEntriesForPeople } from './faces.js';
 import { refreshLocations } from './locations.js';
 import { refreshFlags } from './flags.js';
 import { flushPhotoIndex, loadPhotoIndex, isCacheIncomplete, setCacheIncomplete } from './photoindex.js';
+import { checkAccount } from './account.js';
 import { startSyncTimer, flushAll } from './syncmanager.js';
 import { askConfirm, waitForVisible } from './confirm.js';
 import { setStatusHandler } from './status.js';
@@ -651,8 +652,11 @@ document.getElementById('use-token-btn').addEventListener('click', async () => {
   const token = document.getElementById('token-input').value.trim();
   if (!token) { loginError.textContent = 'Please paste your auth token.'; return; }
   saveToken(token);
-  showApp();
-  await enterApp();
+  try { await finishSignIn(); }
+  catch (err) {
+    loginError.textContent = err.message;
+    log('Login error', err.message);
+  }
 });
 
 let statusHideTimer = null;
@@ -1589,7 +1593,14 @@ function showApp() {
   menuFab.style.display = '';
   layersBtn.style.display = '';
   pinBrowseBtn.style.display = '';
-  authBtn.onclick = () => { closeInfoPopup(); logout(); location.reload(); };
+  authBtn.onclick = async () => {
+    closeInfoPopup();
+    setStatus('Saving changes to pCloud…', 0);
+    // Signing in to another account clears whatever hasn't been uploaded.
+    await Promise.race([flushAll().catch(() => {}), new Promise(r => setTimeout(r, 10000))]);
+    logout();
+    location.reload();
+  };
 }
 
 const emailInput    = document.getElementById('email');
@@ -1631,8 +1642,7 @@ loginForm.addEventListener('submit', async (e) => {
         await loginWithTFA(pendingTfaToken, totpInput.value, document.getElementById('trust-device').checked);
       } catch (err) { tfaRejected = true; throw err; }
     }
-    showApp();
-    await enterApp();
+    await finishSignIn();
   } catch (err) {
     if (err instanceof TwoFactorRequired) {
       pendingTfaToken = err.tfaToken;
@@ -1655,10 +1665,6 @@ loginForm.addEventListener('submit', async (e) => {
     loginBtn.textContent = 'Sign in';
   }
 });
-
-function setupAuthBtn(isLoggedIn) {
-  if (isLoggedIn) showApp();
-}
 
 // Lets a just-set status message actually paint before a synchronous,
 // CPU-heavy call blocks the main thread (e.g. the marker-cluster pass below).
@@ -2255,17 +2261,19 @@ async function main() {
   setMarkerIgnoreHandler(ignoreOnePhoto);
   setMarkerBulkIgnoreHandler(bulkIgnorePhotos);
 
-  const token = getToken();
-  setupAuthBtn(!!token);
+  if (!getToken()) return; // login form is shown
 
-  if (!token) {
-    return; // login form is shown
-  }
+  try { await finishSignIn(); }
+  catch (err) { loginError.textContent = err.message; }
+}
 
+// Common to every way of signing in, and to starting up signed in.
+async function finishSignIn() {
+  if (await checkAccount()) { location.reload(); return; }
+  showApp();
   await enterApp();
 }
 
-// Everything that follows a successful sign-in, however it happened.
 let appReady = false;
 async function enterApp() {
   await startScan();

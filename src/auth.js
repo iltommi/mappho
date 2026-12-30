@@ -4,6 +4,7 @@ import { log } from './log.js';
 const TOKEN_KEY = 'pcloud_token';
 const HOST_KEY = 'pcloud_host';
 const DEVICE_KEY = 'pcloud_deviceid';
+const NEW_SIGNIN_KEY = 'pcloud_new_signin';
 
 function getDeviceId() {
   let id = localStorage.getItem(DEVICE_KEY);
@@ -39,8 +40,13 @@ export function logout() {
 export function handleCallback() {}
 
 export function saveToken(token) {
+  localStorage.setItem(NEW_SIGNIN_KEY, '1');
   localStorage.setItem(TOKEN_KEY, token);
 }
+
+// True from signing in until account.js has checked whose data is stored here.
+export function isNewSignIn() { return localStorage.getItem(NEW_SIGNIN_KEY) === '1'; }
+export function confirmSignIn() { localStorage.removeItem(NEW_SIGNIN_KEY); }
 
 export class TwoFactorRequired extends Error {
   constructor(tfaToken) {
@@ -89,7 +95,7 @@ export async function loginWithPassword(email, password) {
 
   const authToken = data.auth ?? data.token;
   if (!authToken) throw new Error('No auth token in response.');
-  localStorage.setItem(TOKEN_KEY, authToken);
+  saveToken(authToken);
 }
 
 export async function loginWithTFA(tfaToken, code, trustDevice = false) {
@@ -108,5 +114,5 @@ export async function loginWithTFA(tfaToken, code, trustDevice = false) {
 
   const authToken = data.auth ?? data.token ?? data.authtoken;
   if (!authToken) throw new Error('No auth token in TFA response.');
-  localStorage.setItem(TOKEN_KEY, authToken);
+  saveToken(authToken);
 }
