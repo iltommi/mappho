@@ -118,7 +118,7 @@ def reconcile_one(hostname, token, root_path, filename, path_hash, dry_run):
         print(f'  ! {filename} changed remotely since it was read — skipping this file, re-run to retry')
         return 0
 
-    _upload_json(hostname, token, folderid, filename, data, fileid)
+    _upload_json(hostname, token, folderid, filename, data)
     print(f'  ✓ {filename}: uploaded with {fixed} entries corrected')
     return fixed
 

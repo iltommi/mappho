@@ -38,6 +38,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import PurePosixPath
 
+from pcloud_replace import move_into_place
+
 
 STATE_FILE = 'b64_convert_state.json'
 EXTS       = {'.jpg', '.jpeg'}
@@ -133,8 +135,8 @@ def upload_to_folder(hostname, token, folderid, filename, jpeg_data):
 
 def replace_file_content(hostname, token, file_id, jpeg_data):
     """Replaces file_id's content, mirroring pcloud.js's overwriteFile():
-    upload under a temp name in the file's own folder, delete the original,
-    rename the temp upload into place. pCloud's uploadfile?fileid=X does NOT
+    upload under a temp name in the file's own folder, then rename it over
+    the original. pCloud's uploadfile?fileid=X does NOT
     overwrite content in place — verified it silently creates an unrelated
     file in account root instead, ignoring the fileid entirely. So this
     returns a NEW fileid; the original one is gone.
@@ -142,9 +144,7 @@ def replace_file_content(hostname, token, file_id, jpeg_data):
     name, folderid = stat_file(hostname, token, file_id)
     tmp_name = f'{name}.mappho-tmp'
     new_fileid = upload_to_folder(hostname, token, folderid, tmp_name, jpeg_data)
-    fid = file_id.lstrip('f') if isinstance(file_id, str) else file_id
-    _pcloud_api(hostname, token, 'deletefile', {'fileid': fid})
-    _pcloud_api(hostname, token, 'renamefile', {'fileid': new_fileid, 'toname': name})
+    move_into_place(lambda m, p: _pcloud_api(hostname, token, m, p), new_fileid, folderid, name)
     return new_fileid
 
 

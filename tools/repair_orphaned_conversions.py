@@ -10,8 +10,8 @@ file in the account's ROOT folder, leaving every original in Photos/YYYY/MM
 untouched and still broken. This script finds those orphaned root files,
 matches each back to its intended Photos/YYYY/MM/name.ext location by
 parsing the date out of Mappho's own filename convention
-(YYYY-MM-DD_HH-MM-SS_N.ext), and swaps it into place: delete the stale
-original, then move+rename the orphan (a metadata-only pCloud operation —
+(YYYY-MM-DD_HH-MM-SS_N.ext), and swaps it into place: move+rename the
+orphan over the stale original (a metadata-only pCloud operation —
 no re-upload, since the orphan already holds the correctly-converted
 bytes). This salvages the completed ffmpeg work instead of re-encoding
 from scratch.
@@ -36,6 +36,8 @@ import threading
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+from pcloud_replace import move_into_place
 
 STATE_FILE = 'repair_orphans_state.json'
 NAME_RE = re.compile(r'^(\d{4})-(\d{2})-(\d{2})_\d{2}-\d{2}-\d{2}_\d+\.\w+$')
@@ -120,18 +122,16 @@ def repair_one(hostname, token, photos_path, orphan, execute):
         return {'kind': 'error', 'name': name,
                  'msg': f'no original found at Photos/{year}/{month}/{name} — not touching orphan'}
 
-    plan = (f'{name}: delete stale original (fileid {original["fileid"]}, '
+    plan = (f'{name}: replace stale original (fileid {original["fileid"]}, '
             f'{original["size"]/1e6:.1f} MB) in Photos/{year}/{month}, '
-            f'then move converted orphan (fileid {orphan["fileid"]}, '
-            f'{orphan["size"]/1e6:.1f} MB) into place')
+            f'with converted orphan (fileid {orphan["fileid"]}, '
+            f'{orphan["size"]/1e6:.1f} MB)')
 
     if not execute:
         return {'kind': 'planned', 'name': name, 'msg': plan}
 
     try:
-        _pcloud_api(hostname, token, 'deletefile', {'fileid': original['fileid']})
-        _pcloud_api(hostname, token, 'renamefile',
-                    {'fileid': orphan['fileid'], 'tofolderid': folderid, 'toname': name})
+        move_into_place(lambda m, p: _pcloud_api(hostname, token, m, p), orphan['fileid'], folderid, name)
     except Exception as e:
         return {'kind': 'error', 'name': name, 'msg': f'{plan} — FAILED mid-way: {e}'}
 

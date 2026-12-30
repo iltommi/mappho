@@ -61,11 +61,9 @@ alone is trusted enough to fix, but only losslessly: a bitstream-filter
 rewrite of the H.264 SPS's video_full_range_flag (no re-encode, no pixel
 remapping — verified byte-identical output size on the confirmed case).
 
-Uploads use the same upload-temp -> delete-original -> rename-into-place
-sequence as Mappho's own overwriteFile() in src/pcloud.js: stat the file
+Uploads use the same upload-temp -> rename-over-original sequence as Mappho's own overwriteFile() in src/pcloud.js: stat the file
 for its name+parentfolderid, upload the converted bytes under a temp name
-in that same folder, delete the original, then rename the temp upload into
-place. This means the file gets a NEW fileid (pCloud's uploadfile?fileid=X
+in that same folder, then rename that over the original. This means the file gets a NEW fileid (pCloud's uploadfile?fileid=X
 does NOT overwrite content in place the way an earlier version of this
 script — and convert_b64_jpegs.py's upload_inplace() — assumed; verified
 the hard way: it silently uploads a new file to account ROOT instead,
@@ -121,6 +119,8 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path, PurePosixPath
+
+from pcloud_replace import move_into_place
 
 STATE_FILE = 'video_codec_convert_state.json'
 EXTS       = {'.mp4', '.mov'}
@@ -292,8 +292,8 @@ def upload_to_folder(hostname, token, folderid, filename, data: bytes, content_t
 def replace_file_content(hostname, token, file_id, data: bytes):
     """Replaces file_id's content, mirroring pcloud.js's overwriteFile():
     upload the new bytes under a temp name in the file's own folder first
-    (so the original survives if the upload fails), delete the original,
-    then rename the temp upload into place. Returns the NEW fileid — pCloud
+    (so the original survives if the upload fails), then rename it over the
+    original. Returns the NEW fileid — pCloud
     always assigns a fresh one on upload; passing the old fileid to
     uploadfile does NOT overwrite it in place (confirmed: doing so silently
     creates an unrelated file in account root instead).
@@ -301,8 +301,7 @@ def replace_file_content(hostname, token, file_id, data: bytes):
     name, folderid = stat_file(hostname, token, file_id)
     tmp_name = f'{name}.mappho-tmp'
     new_fileid = upload_to_folder(hostname, token, folderid, tmp_name, data)
-    _pcloud_api(hostname, token, 'deletefile', {'fileid': _normalize_fileid(file_id)})
-    _pcloud_api(hostname, token, 'renamefile', {'fileid': new_fileid, 'toname': name})
+    move_into_place(lambda m, p: _pcloud_api(hostname, token, m, p), new_fileid, folderid, name)
     return new_fileid
 
 
@@ -699,12 +698,11 @@ def _download_json_by_path(hostname, token, remote_path):
     return data, fileid, folderid, meta.get('hash')
 
 
-def _upload_json(hostname, token, folderid, filename, data, prev_fileid):
+def _upload_json(hostname, token, folderid, filename, data):
     body = json.dumps(data).encode('utf-8')
     tmp_name = f'{filename}.mappho-tmp'
     new_fileid = upload_to_folder(hostname, token, folderid, tmp_name, body, content_type='application/json')
-    _pcloud_api(hostname, token, 'deletefile', {'fileid': prev_fileid})
-    _pcloud_api(hostname, token, 'renamefile', {'fileid': new_fileid, 'toname': filename})
+    move_into_place(lambda m, p: _pcloud_api(hostname, token, m, p), new_fileid, folderid, filename)
     return new_fileid
 
 
@@ -746,7 +744,7 @@ def patch_hash_keyed_json(hostname, token, remote_path, filename, hash_migration
     if not _remote_unchanged(hostname, token, fileid, remote_hash):
         print(f'  ! {filename} changed remotely since it was read — skipping this file\'s patch for now')
         return -1
-    _upload_json(hostname, token, folderid, filename, data, fileid)
+    _upload_json(hostname, token, folderid, filename, data)
     return patched
 
 
@@ -768,7 +766,7 @@ def patch_fileid_dict_json(hostname, token, remote_path, filename, fileid_migrat
     if not _remote_unchanged(hostname, token, fileid, remote_hash):
         print(f'  ! {filename} changed remotely since it was read — skipping this file\'s patch for now')
         return -1
-    _upload_json(hostname, token, folderid, filename, data, fileid)
+    _upload_json(hostname, token, folderid, filename, data)
     return patched
 
 
@@ -795,7 +793,7 @@ def patch_fileid_array_json(hostname, token, remote_path, filename, fileid_migra
         print(f'  ! {filename} changed remotely since it was read — skipping this file\'s patch for now')
         return -1
     data['fileids'] = new_list
-    _upload_json(hostname, token, folderid, filename, data, fileid)
+    _upload_json(hostname, token, folderid, filename, data)
     return patched
 
 

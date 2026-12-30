@@ -254,28 +254,6 @@ def merge_exif(primary, *others):
     return result
 
 
-def _upload_jpeg_inplace(hostname, token, file_id, name, jpeg_data):
-    """Upload jpeg_data over an existing pCloud file (same fileid, no delete needed)."""
-    fid      = file_id.lstrip('f') if isinstance(file_id, str) else file_id
-    boundary = b'BoundaryNaMeDuP9Ma4Y'
-    body = (
-        b'--' + boundary + b'\r\n'
-        b'Content-Disposition: form-data; name="file"; filename="'
-        + name.encode() + b'"\r\nContent-Type: image/jpeg\r\n\r\n'
-        + jpeg_data
-        + b'\r\n--' + boundary + b'--\r\n'
-    )
-    url = f'https://{hostname}/uploadfile?fileid={fid}&access_token={token}&nopartial=1'
-    req = urllib.request.Request(
-        url, data=body, method='POST',
-        headers={'Content-Type': f'multipart/form-data; boundary={boundary.decode()}'},
-    )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        result = json.loads(resp.read())
-    if result.get('result') != 0:
-        raise RuntimeError(f'pCloud upload error: {result.get("error", result)}')
-
-
 def inject_exif_and_upload(remote, path, keeper, merged):
     """
     Download the keeper JPEG, inject the merged EXIF dict, and overwrite it
@@ -676,7 +654,9 @@ def main():
         # Skip EXIF merge if keeper's EXIF couldn't be read — would overwrite unknown-but-present data.
         if keeper_exif is not GPS_UNKNOWN and valid_others:
             merged = merge_exif(keeper_exif or {}, *valid_others)
-            inject_exif_and_upload(args.remote, args.path, keeper, merged)
+            if not inject_exif_and_upload(args.remote, args.path, keeper, merged):
+                tprint('  EXIF merge failed — nothing deleted; run again to retry.')
+                return False
 
         for f in others:
             ok, err = delete_file(args.remote, args.path, f['Path'])
@@ -696,12 +676,14 @@ def main():
 
         with state_lock:
             processed += 1
+        return True
 
     def auto_keep(gkey, gfiles, exifs, keeper_idx, label):
         keeper = gfiles[keeper_idx]
         others = [gfiles[j] for j in range(len(gfiles)) if j != keeper_idx]
         tprint(label)
-        do_keep(keeper, others, exifs, keeper_idx)
+        if not do_keep(keeper, others, exifs, keeper_idx):
+            return
         with state_lock:
             done.add(gkey)
             save_state(done)
@@ -778,7 +760,10 @@ def main():
             others = [gfiles[j] for j in range(len(gfiles)) if j != keeper_idx]
 
             print(f'  Keeping {PurePosixPath(keeper["Path"]).name}')
-            do_keep(keeper, others, exifs, keeper_idx)
+            if not do_keep(keeper, others, exifs, keeper_idx):
+                with state_lock:
+                    done.discard(gkey)
+                    save_state(done)
 
     except KeyboardInterrupt:
         print('\nInterrupted — progress saved.')

@@ -31,6 +31,8 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
 
+from convert_b64_jpegs import replace_file_content
+
 
 # Sentinel: GPS status could not be read (network error). Distinct from None = confirmed no GPS.
 GPS_UNKNOWN = object()
@@ -236,33 +238,17 @@ def inject_gps_and_upload(remote, path, hostname, token, file_entry, gps_dict):
         print(f" FAILED ({e})")
         return False
 
-    fid      = file_entry["ID"].lstrip("f")
-    boundary = b"PythonBoundary7MA4YWxkTrZu0gW"
-    body = (
-        b"--" + boundary + b"\r\n"
-        b'Content-Disposition: form-data; name="file"; filename="'
-        + name.encode() + b'"\r\nContent-Type: image/jpeg\r\n\r\n'
-        + modified
-        + b"\r\n--" + boundary + b"--\r\n"
-    )
-    url = f"https://{hostname}/uploadfile?fileid={fid}&access_token={token}&nopartial=1"
     print(" uploading …", end="", flush=True)
     try:
-        req = urllib.request.Request(
-            url, data=body, method="POST",
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary.decode()}"},
-        )
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            result = json.loads(resp.read())
-        if result.get("result") == 0:
-            print(" done.")
-            return True
-        else:
-            print(f" FAILED: {result.get('error', result)}")
-            return False
+        # uploadfile?fileid=X does not overwrite: it creates a separate file in
+        # the account root. replace_file_content does it properly.
+        new_fileid = replace_file_content(hostname, token, file_entry["ID"], modified)
     except Exception as e:
         print(f" FAILED: {e}")
         return False
+    file_entry["ID"] = f"f{new_fileid}"  # the same file may be in a later pair
+    print(" done.")
+    return True
 
 
 # ── Interactive comparison window ─────────────────────────────────────────────
