@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
 
+# Two builds publishing at once would delete each other's release.
+concurrency:
+  group: release
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -51,12 +55,26 @@ jobs:
       - name: Publish latest release
         run: |
           cp android/app/build/outputs/apk/release/app-release.apk Mappho.apk
+          staged="build-$GITHUB_SHA"
+
+          # Upload to a draft first, so the current release stays available
+          # until the new APK is on GitHub.
+          gh release delete "$staged" --yes 2>/dev/null || true
+          gh release create "$staged" --draft \
+            --target "$GITHUB_SHA" \
+            --title "Latest" \
+            --notes "Built from $GITHUB_SHA" \
+            Mappho.apk
+
+          # Then swap: the tag has to go too, or it would keep pointing at the
+          # previous commit.
           gh release delete latest --cleanup-tag --yes 2>/dev/null || true
           git push --delete origin refs/tags/latest 2>/dev/null || true
-          gh release create latest \
-            --title "Latest" \
-            --notes "Built from ${{ github.sha }}" \
-            --latest \
-            Mappho.apk
+          for attempt in 1 2 3 4 5; do
+            gh release edit "$staged" --tag latest --target "$GITHUB_SHA" --draft=false --latest && exit 0
+            sleep $((attempt * 5))
+          done
+          echo "::error::Not published. The APK is in the draft release $staged."
+          exit 1
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
